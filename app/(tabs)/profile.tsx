@@ -26,6 +26,7 @@ import {
   Sun,
   Save,
   Trash2,
+  MessageCircle,
 } from 'lucide-react-native';
 import { clearLocalAppStorage, getUserProfile, saveUserProfile, UserProfile } from '@/lib/storage';
 import { useRouter } from 'expo-router';
@@ -33,7 +34,7 @@ import * as Updates from 'expo-updates';
 import Constants from 'expo-constants';
 import * as Application from 'expo-application';
 import { getPasswordResetRedirect } from '@/lib/auth-link';
-import { supabase } from '@/lib/supabase';
+import { getCloudSession, signOutCloud, supabase } from '@/lib/supabase';
 import { syncAll } from '@/lib/sync';
 import { Session } from '@supabase/supabase-js';
 import { useTheme } from '@/lib/theme';
@@ -47,6 +48,7 @@ export default function ProfileScreen() {
   const [syncing, setSyncing] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [session, setSession] = useState<Session | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'signup' | 'forgot' | null>(null);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -57,9 +59,33 @@ export default function ProfileScreen() {
   const runningVersion = Updates.manifest?.version ?? Constants.expoConfig?.version ?? installedVersion;
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => setSession(session));
-    supabase.auth.onAuthStateChange((_e, session) => setSession(session));
+    let active = true;
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, next) => {
+      if (!active) return;
+      if (next) {
+        setSession(next);
+        return;
+      }
+      if (event === 'SIGNED_OUT') setSession(null);
+    });
+    void getCloudSession()
+      .then((next) => {
+        if (!active) return;
+        setSession((current) => next ?? current);
+      })
+      .catch(() => {
+        // Keep the last known sign-in on screen if the check fails.
+      })
+      .finally(() => {
+        if (active) setAuthReady(true);
+      });
     loadProfile();
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
   }, []);
 
   const loadProfile = async () => {
@@ -135,7 +161,7 @@ export default function ProfileScreen() {
   const handleSignOut = async () => {
     Alert.alert('Sign out', 'Are you sure?', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Sign out', style: 'destructive', onPress: () => supabase.auth.signOut() },
+      { text: 'Sign out', style: 'destructive', onPress: () => void signOutCloud() },
     ]);
   };
 
@@ -284,6 +310,19 @@ export default function ProfileScreen() {
         {/* Settings */}
         <Text style={[styles.sectionLabel, { color: colors.muted }]}>Settings</Text>
         <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
+          <TouchableOpacity
+            style={styles.row}
+            onPress={() => router.push('/assistant' as any)}
+            activeOpacity={0.7}
+          >
+            <MessageCircle size={18} color={colors.subtext} />
+            <Text style={[styles.rowText, { color: colors.text }]}>Assistant</Text>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowValue, { color: colors.muted }]}>Ask about your money</Text>
+              <ChevronRight size={16} color={colors.placeholder} />
+            </View>
+          </TouchableOpacity>
+          <View style={[styles.rowDivider, { backgroundColor: colors.rowDivider }]} />
           {/* Currency */}
           <TouchableOpacity
             style={styles.row}
@@ -315,7 +354,11 @@ export default function ProfileScreen() {
         {/* Cloud Sync / Auth */}
         <Text style={[styles.sectionLabel, { color: colors.muted }]}>Cloud Sync</Text>
         <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }]}>
-          {!session ? (
+          {!authReady ? (
+            <View style={styles.authPrompt}>
+              <ActivityIndicator color={colors.primary} />
+            </View>
+          ) : !session ? (
             authMode ? (
               <View style={styles.authForm}>
                 <Text style={[styles.authTitle, { color: colors.text }]}>

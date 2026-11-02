@@ -9,6 +9,7 @@ import {
   DeviceEventEmitter,
   TextInput,
   Modal,
+  Alert,
 } from 'react-native';
 import { Image } from 'expo-image';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -42,7 +43,9 @@ import {
   CheckCircle2,
   AlertTriangle,
   ArrowRightLeft,
+  Calendar,
   Scale,
+  MessageCircle,
 } from 'lucide-react-native';
 import { useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
@@ -61,6 +64,7 @@ import {
   getCurrencySymbol,
   getLastCheckPromptMonth,
   setLastCheckPromptMonth,
+  expenseTagLabel,
   type MonthData,
   type Transaction,
   type MonthReconciliation,
@@ -68,7 +72,8 @@ import {
 import { iconForCategory, colorForCategory } from '@/components/category-icon';
 
 import { useTheme, type ThemeColors } from '@/lib/theme';
-import { TRANSACTIONS_SYNCED_EVENT } from '@/lib/sync';
+import { DATA_SYNCED_EVENT, TRANSACTIONS_SYNCED_EVENT } from '@/lib/sync';
+import { deletePlannedExpense, getPlannedExpenses, plannedForView, type PlannedExpense } from '@/lib/planned';
 import { FALLBACK_PROFILE_AVATAR_URI } from '@/constants/profileDisplay';
 import { useScrollToTopOnFocus } from '@/hooks/use-scroll-to-top-on-focus';
 
@@ -144,6 +149,8 @@ export default function HomeScreen() {
   const [showCarryForwardModal, setShowCarryForwardModal] = useState(false);
   const [carryToNextMonth, setCarryToNextMonth] = useState(false); // true = current→next, false = prev→current
   const [currencySymbol, setCurrencySymbol] = useState('$');
+  const [plannedItems, setPlannedItems] = useState<PlannedExpense[]>([]);
+  const [showComingUp, setShowComingUp] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -201,6 +208,7 @@ export default function HomeScreen() {
         expenses: all.flatMap((m) => m.expenses),
       });
     }
+    setPlannedItems(await getPlannedExpenses());
     setLoading(false);
   }, [currentDate, fromDate, toDate]);
 
@@ -223,8 +231,12 @@ export default function HomeScreen() {
   }, [isFocused]);
 
   useEffect(() => {
-    const sub = DeviceEventEmitter.addListener(TRANSACTIONS_SYNCED_EVENT, loadData);
-    return () => sub.remove();
+    const onTransactions = DeviceEventEmitter.addListener(TRANSACTIONS_SYNCED_EVENT, loadData);
+    const onSynced = DeviceEventEmitter.addListener(DATA_SYNCED_EVENT, loadData);
+    return () => {
+      onTransactions.remove();
+      onSynced.remove();
+    };
   }, [loadData]);
 
   // Auto-prompt: once per month, ask the user to check their balance for the previous month
@@ -255,6 +267,29 @@ export default function HomeScreen() {
   }, [isFocused]);
 
   const { totalIncome, totalExpenses, cashExpenses, onlineExpenses, balance } = getSummaries(data);
+  const plannedVisible = useMemo(() => plannedForView(plannedItems), [plannedItems]);
+  const plannedTotal = plannedVisible.reduce((sum, item) => sum + item.amount, 0);
+
+  const recordPlanned = async (item: PlannedExpense) => {
+    const now = new Date();
+    await saveTransaction(now, {
+      amount: item.amount,
+      date: now.toISOString(),
+      note: item.note,
+      category: item.category,
+      type: 'expense',
+      paidWith: 'cash',
+    });
+    await deletePlannedExpense(item.id);
+    await loadData();
+  };
+
+  const askRecordPlanned = (item: PlannedExpense) => {
+    Alert.alert('Record expense', 'This amount will count in your balance.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Record expense', onPress: () => { void recordPlanned(item); } },
+    ]);
+  };
 
   // Check if next month already has a carry-forward income from this month
   const [nextMonthCarryDone, setNextMonthCarryDone] = useState(false);
@@ -285,6 +320,7 @@ export default function HomeScreen() {
       if (toDate && key > toDate) return false;
       if (q) {
         const paidWith = t.type === 'expense' ? resolvePaidWith(t) : '';
+        const tagLabel = expenseTagLabel(t.tag);
         const hay = [
           t.note,
           t.category,
@@ -292,6 +328,8 @@ export default function HomeScreen() {
           t.amount.toString(),
           t.amount.toFixed(2),
           paidWith,
+          tagLabel,
+          t.tag,
         ]
           .filter(Boolean)
           .join(' ')
@@ -365,31 +403,48 @@ export default function HomeScreen() {
             <Text style={[styles.greeting, { color: colors.text }]}>ACO</Text>
             <Text style={[styles.subGreeting, { color: colors.muted }]}>{format(new Date(), 'EEEE, d MMMM')}</Text>
           </View>
-          <TouchableOpacity
-            style={[
-              styles.profileBtn,
-              {
-                backgroundColor: colors.card,
-                borderColor: colors.border,
-              },
-            ]}
-            onPress={() => router.push('/(tabs)/profile' as any)}
-            activeOpacity={0.75}
-            accessibilityRole="button"
-            accessibilityLabel="Profile"
-          >
-            {avatarLoadFailed ? (
-              <User size={22} color={colors.heading} strokeWidth={2} />
-            ) : (
-              <Image
-                source={{ uri: profileAvatarUri }}
-                style={styles.profileImage}
-                contentFit="cover"
-                transition={150}
-                onError={() => setAvatarLoadFailed(true)}
-              />
-            )}
-          </TouchableOpacity>
+          <View style={styles.headerActions}>
+            <TouchableOpacity
+              style={[
+                styles.profileBtn,
+                {
+                  backgroundColor: colors.card,
+                  borderColor: colors.border,
+                },
+              ]}
+              onPress={() => router.push('/assistant' as any)}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel="Assistant"
+            >
+              <MessageCircle size={20} color={colors.heading} strokeWidth={2.25} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[
+                styles.profileBtn,
+                {
+                  backgroundColor: colors.card,
+                  borderColor: colors.border,
+                },
+              ]}
+              onPress={() => router.push('/(tabs)/profile' as any)}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel="Profile"
+            >
+              {avatarLoadFailed ? (
+                <User size={22} color={colors.heading} strokeWidth={2} />
+              ) : (
+                <Image
+                  source={{ uri: profileAvatarUri }}
+                  style={styles.profileImage}
+                  contentFit="cover"
+                  transition={150}
+                  onError={() => setAvatarLoadFailed(true)}
+                />
+              )}
+            </TouchableOpacity>
+          </View>
         </View>
 
         {/* Balance Card */}
@@ -524,6 +579,17 @@ export default function HomeScreen() {
             <ChevronRight size={16} color={colors.muted} />
           </TouchableOpacity>
         )}
+
+        <TouchableOpacity
+          style={[styles.comingBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
+          onPress={() => setShowComingUp(true)}
+          activeOpacity={0.8}
+        >
+          <Calendar size={18} color="#D97706" />
+          <Text style={[styles.comingBtnLabel, { color: colors.text }]}>Coming up</Text>
+          <Text style={[styles.comingBtnTotal, { color: colors.text }]}>{plannedTotal.toFixed(2)}</Text>
+          <ChevronRight size={16} color={colors.muted} />
+        </TouchableOpacity>
 
         {/* Transactions */}
         <View style={styles.sectionHeader}>
@@ -733,9 +799,13 @@ export default function HomeScreen() {
                     ? colorForCategory(t.category)
                     : '#EF4444';
                   const noteText = t.note || format(new Date(t.date), 'h:mm a');
-                  const subtitle = paidWith
-                    ? `${paidWith === 'online' ? 'Online' : 'Cash'} · ${noteText}`
-                    : noteText;
+                  const subtitle = [
+                    paidWith ? (paidWith === 'online' ? 'Online' : 'Cash') : '',
+                    expenseTagLabel(t.tag),
+                    noteText,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
 
                   return (
                     <TouchableOpacity
@@ -782,6 +852,79 @@ export default function HomeScreen() {
 
         <View style={{ height: 24 }} />
       </ScrollView>
+
+      <Modal visible={showComingUp} animationType="slide" onRequestClose={() => setShowComingUp(false)}>
+        <SafeAreaView style={[styles.container, { backgroundColor: colors.bg }]} edges={['top']}>
+          <View style={[styles.comingHeader, { borderBottomColor: colors.border }]}>
+            <TouchableOpacity
+              onPress={() => setShowComingUp(false)}
+              style={[styles.chevronBtn, { backgroundColor: colors.card2 }]}
+              accessibilityLabel="Close"
+            >
+              <X size={18} color={colors.subtext} />
+            </TouchableOpacity>
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>Coming up</Text>
+            <TouchableOpacity
+              onPress={() => router.push({ pathname: '/add-transaction', params: { later: '1' } })}
+              hitSlop={8}
+            >
+              <Text style={[styles.clearFilters, { color: colors.heading }]}>Add</Text>
+            </TouchableOpacity>
+          </View>
+          <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
+            <Text style={[styles.plannedTotalValue, { color: colors.text }]}>{plannedTotal.toFixed(2)}</Text>
+            <Text style={[styles.plannedHint, { color: colors.muted }]}>Stays off your balance.</Text>
+            {plannedVisible.length === 0 ? (
+              <View style={[styles.emptyCard, { backgroundColor: colors.card, borderColor: colors.border, marginTop: 16 }]}>
+                <Text style={[styles.emptyText, { color: colors.muted }]}>Nothing here yet.</Text>
+              </View>
+            ) : (
+              <View style={[styles.txList, { backgroundColor: colors.card, borderColor: colors.border, marginTop: 16 }]}>
+                {plannedVisible.map((item, i) => (
+                  <View
+                    key={item.id}
+                    style={[
+                      styles.txRow,
+                      styles.plannedRow,
+                      i < plannedVisible.length - 1 && [styles.txRowBorder, { borderBottomColor: colors.border2 }],
+                    ]}
+                  >
+                    <TouchableOpacity
+                      style={styles.plannedMain}
+                      onPress={() =>
+                        router.push({ pathname: '/add-transaction', params: { later: '1', id: item.id } })
+                      }
+                      activeOpacity={0.7}
+                    >
+                      <View style={[styles.txIcon, { backgroundColor: '#D9770618' }]}>
+                        <Calendar size={18} color="#D97706" />
+                      </View>
+                      <View style={styles.txMeta}>
+                        <Text style={[styles.txTitle, { color: colors.text }]} numberOfLines={1}>
+                          {item.note || item.category}
+                        </Text>
+                        {item.note && item.category ? (
+                          <Text style={[styles.txNote, { color: colors.muted }]} numberOfLines={1}>
+                            {item.category}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <Text style={[styles.txAmount, { color: '#D97706' }]}>{item.amount.toFixed(2)}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.recordBtn, { borderColor: colors.border, backgroundColor: colors.card2 }]}
+                      onPress={() => askRecordPlanned(item)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={[styles.recordBtnText, { color: colors.heading }]}>Record expense</Text>
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </View>
+            )}
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
 
       <DatePickerModal
         visible={datePickerTarget !== null}
@@ -1258,6 +1401,11 @@ const styles = StyleSheet.create({
     paddingTop: 20,
     paddingBottom: 16,
   },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
   greeting: { fontSize: 22, fontWeight: '800' },
   subGreeting: { fontSize: 13, marginTop: 2 },
   profileBtn: {
@@ -1333,6 +1481,39 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   sectionTitle: { fontSize: 16, fontWeight: '700', flexShrink: 1 },
+  comingBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+    marginBottom: 16,
+  },
+  comingBtnLabel: { flex: 1, fontSize: 15, fontWeight: '700' },
+  comingBtnTotal: { fontSize: 15, fontWeight: '800' },
+  comingHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+  },
+  plannedHint: { fontSize: 12, marginTop: 2 },
+  plannedTotalValue: { fontSize: 22, fontWeight: '800', marginTop: 2 },
+  plannedRow: { flexDirection: 'column', alignItems: 'stretch' },
+  plannedMain: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  recordBtn: {
+    alignSelf: 'flex-end',
+    marginTop: 10,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  recordBtnText: { fontSize: 12, fontWeight: '700' },
   sectionActions: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -5,6 +5,24 @@ export type Category = string;
 /** How an expense was paid. Older records without this field count as cash. */
 export type PaidWith = 'cash' | 'online';
 
+/** Optional label on an expense. Missing means no tag. */
+export type ExpenseTag = 'special' | 'new' | 'accidental';
+
+export const EXPENSE_TAGS: { id: ExpenseTag; label: string }[] = [
+  { id: 'special', label: 'Special' },
+  { id: 'new', label: 'New' },
+  { id: 'accidental', label: 'Accidental' },
+];
+
+export function normalizeExpenseTag(value: unknown): ExpenseTag | undefined {
+  if (value === 'special' || value === 'new' || value === 'accidental') return value;
+  return undefined;
+}
+
+export function expenseTagLabel(tag?: ExpenseTag | null): string {
+  return EXPENSE_TAGS.find((item) => item.id === tag)?.label ?? '';
+}
+
 export interface Transaction {
   id?: string;
   amount: number;
@@ -14,6 +32,8 @@ export interface Transaction {
   type: 'income' | 'expense';
   /** Only used for expenses. Missing values are treated as cash. */
   paidWith?: PaidWith;
+  /** Only used for expenses. Leave unset when the expense has no tag. */
+  tag?: ExpenseTag;
 }
 
 export interface UserProfile {
@@ -82,8 +102,8 @@ export interface ExpensePrompt {
   updatedAt: string;
 }
 
-/** One-time date, same calendar day each month, or every N days. */
-export type ReminderKind = 'once' | 'monthly' | 'interval';
+/** One-time date, same calendar day each month, every N days, or a list of specific dates. */
+export type ReminderKind = 'once' | 'monthly' | 'interval' | 'multi';
 
 export interface Reminder {
   id: string;
@@ -102,6 +122,8 @@ export interface Reminder {
   intervalStartAt?: string;
   /** Set when the user marks an interval reminder done */
   lastCompletedAt?: string;
+  /** ISO date strings for multi-date reminders */
+  fireDates?: string[];
   enabled: boolean;
   isActive: boolean;
   createdAt: string;

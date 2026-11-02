@@ -8,12 +8,20 @@ import {
   setMinutes,
   setSeconds,
   setMilliseconds,
+  startOfDay,
 } from 'date-fns';
 import type { Reminder, ReminderKind } from './types';
 import { fireAtFromDateKey, PETROL_REFUEL_REMINDER_ID, PETROL_REFUEL_TIME } from './fuel';
 import { pushReminder, requestSyncNow } from './sync';
 
 const REMINDERS_STORAGE_KEY = 'reminders_v1';
+
+/** Upcoming amounts use this id prefix so they stay out of the reminder list. */
+export const PLANNED_EXPENSE_PREFIX = 'planned-';
+
+export function isPlannedReminderId(id: string): boolean {
+  return id.startsWith(PLANNED_EXPENSE_PREFIX);
+}
 const INTERVAL_SCHEDULE_COUNT = 6;
 
 function generateReminderId(): string {
@@ -46,6 +54,12 @@ function safeDate(value?: string): Date | null {
   return isValid(parsed) ? parsed : null;
 }
 
+function multiFireAt(iso: string, time: string): Date | null {
+  const parsed = safeDate(iso);
+  if (!parsed) return null;
+  return applyTime(startOfDay(parsed), time);
+}
+
 function clampMonthDay(day?: number): number {
   if (!Number.isFinite(day)) return 1;
   return Math.min(31, Math.max(1, Math.floor(day as number)));
@@ -71,6 +85,15 @@ export function getReminderDueAt(reminder: Reminder, now = new Date()): Date | n
     return safeDate(reminder.fireAt);
   }
 
+  if (reminder.kind === 'multi') {
+    const upcoming = (reminder.fireDates ?? [])
+      .map((d) => multiFireAt(d, reminder.time))
+      .filter((d): d is Date => d !== null)
+      .filter((d) => d.getTime() > now.getTime())
+      .sort((a, b) => a.getTime() - b.getTime());
+    return upcoming[0] ?? null;
+  }
+
   if (reminder.kind === 'monthly') {
     const day = clampMonthDay(reminder.monthDay);
     const withTime = (base: Date) => applyTime(new Date(base.getFullYear(), base.getMonth(), day), reminder.time);
@@ -93,7 +116,7 @@ export function getReminderDueAt(reminder: Reminder, now = new Date()): Date | n
 }
 
 export function isReminderOverdue(reminder: Reminder, now = new Date()): boolean {
-  if (reminder.kind === 'monthly') return false;
+  if (reminder.kind === 'monthly' || reminder.kind === 'multi') return false;
   const due = getReminderDueAt(reminder, now);
   if (!due) return false;
   return due.getTime() <= now.getTime();
@@ -102,6 +125,14 @@ export function isReminderOverdue(reminder: Reminder, now = new Date()): boolean
 /** Future fire times to register with the OS. */
 export function getReminderScheduleDates(reminder: Reminder, now = new Date()): Date[] {
   if (!reminder.enabled || !reminder.isActive) return [];
+
+  if (reminder.kind === 'multi') {
+    return (reminder.fireDates ?? [])
+      .map((d) => multiFireAt(d, reminder.time))
+      .filter((d): d is Date => d !== null)
+      .filter((d) => d.getTime() > now.getTime())
+      .sort((a, b) => a.getTime() - b.getTime());
+  }
 
   if (reminder.kind === 'once') {
     const due = getReminderDueAt(reminder, now);
@@ -132,6 +163,7 @@ export function getReminderScheduleDates(reminder: Reminder, now = new Date()): 
 export function reminderKindLabel(kind: ReminderKind): string {
   if (kind === 'once') return 'One time';
   if (kind === 'monthly') return 'Every month';
+  if (kind === 'multi') return 'Multiple dates';
   return 'Every few days';
 }
 
@@ -146,6 +178,17 @@ export function formatReminderSchedule(reminder: Reminder, now = new Date()): st
   if (reminder.kind === 'once') {
     if (!due) return 'No date set';
     return format(due, "EEE, d MMM yyyy 'at' h:mm a");
+  }
+
+  if (reminder.kind === 'multi') {
+    const total = (reminder.fireDates ?? []).length;
+    const upcoming = (reminder.fireDates ?? [])
+      .map((d) => multiFireAt(d, reminder.time))
+      .filter((d): d is Date => d !== null)
+      .filter((d) => d.getTime() > now.getTime())
+      .sort((a, b) => a.getTime() - b.getTime());
+    if (upcoming.length === 0) return `${total} date${total === 1 ? '' : 's'} • All passed`;
+    return `${upcoming.length} of ${total} upcoming • Next ${format(upcoming[0], 'd MMM')} at ${timeLabel}`;
   }
 
   if (reminder.kind === 'monthly') {
@@ -203,7 +246,7 @@ async function saveReminders(reminders: Reminder[]): Promise<void> {
 
 export async function getActiveReminders(): Promise<Reminder[]> {
   const reminders = await getReminders();
-  return reminders.filter((reminder) => reminder.isActive);
+  return reminders.filter((reminder) => reminder.isActive && !isPlannedReminderId(reminder.id));
 }
 
 export async function getReminderById(id: string): Promise<Reminder | null> {
@@ -220,6 +263,7 @@ export interface UpsertReminderInput {
   fireAt?: string;
   monthDay?: number;
   intervalDays?: number;
+  fireDates?: string[];
   enabled?: boolean;
   isActive?: boolean;
 }
@@ -250,6 +294,7 @@ export async function upsertReminder(input: UpsertReminderInput): Promise<Remind
               : nowIso
             : undefined,
         lastCompletedAt: input.kind === 'interval' ? existing.lastCompletedAt : undefined,
+        fireDates: input.kind === 'multi' ? (input.fireDates ?? []) : undefined,
         enabled: input.enabled ?? existing.enabled,
         isActive: input.isActive ?? true,
         updatedAt: nowIso,
@@ -262,6 +307,7 @@ export async function upsertReminder(input: UpsertReminderInput): Promise<Remind
     }
   }
 
+  const prior = input.id ? reminders.find((item) => item.id === input.id) : undefined;
   const reminder: Reminder = {
     id: input.id || generateReminderId(),
     title,
@@ -271,14 +317,15 @@ export async function upsertReminder(input: UpsertReminderInput): Promise<Remind
     fireAt: input.kind === 'once' ? input.fireAt : undefined,
     monthDay: input.kind === 'monthly' ? clampMonthDay(input.monthDay) : undefined,
     intervalDays: input.kind === 'interval' ? clampIntervalDays(input.intervalDays) : undefined,
-    intervalStartAt: input.kind === 'interval' ? nowIso : undefined,
+    intervalStartAt: input.kind === 'interval' ? (prior?.intervalStartAt ?? nowIso) : undefined,
+    fireDates: input.kind === 'multi' ? (input.fireDates ?? []) : undefined,
     enabled: input.enabled ?? true,
     isActive: input.isActive ?? true,
-    createdAt: nowIso,
+    createdAt: prior?.createdAt ?? nowIso,
     updatedAt: nowIso,
   };
 
-  await saveReminders([reminder, ...reminders]);
+  await saveReminders([reminder, ...reminders.filter((item) => item.id !== reminder.id)]);
   pushReminder(reminder).catch((err) => console.error('Reminder sync failed:', err));
   requestSyncNow();
   return reminder;
@@ -331,6 +378,20 @@ export async function archiveReminder(id: string): Promise<void> {
   const archived = updated.find((reminder) => reminder.id === id);
   if (archived) {
     pushReminder(archived).catch((err) => console.error('Reminder archive sync failed:', err));
+  }
+  requestSyncNow();
+}
+
+export async function restoreReminder(id: string): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const reminders = await getReminders();
+  const updated = reminders.map((reminder) =>
+    reminder.id === id ? { ...reminder, isActive: true, updatedAt: nowIso } : reminder,
+  );
+  await saveReminders(updated);
+  const restored = updated.find((reminder) => reminder.id === id);
+  if (restored) {
+    pushReminder(restored).catch((err) => console.error('Reminder restore sync failed:', err));
   }
   requestSyncNow();
 }

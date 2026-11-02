@@ -1,6 +1,7 @@
 import {
   adjustGoalProgress,
   archiveGoal,
+  restoreGoal,
   getActiveGoals,
   getGoalProgressSummary,
   syncGoalPeriods,
@@ -12,6 +13,7 @@ import {
 } from "@/lib/notifications";
 import {
   archiveExpensePrompt,
+  restoreExpensePrompt,
   EXPENSE_PROMPTS_CHANGED_EVENT,
   formatExpensePromptSchedule,
   getActiveExpensePrompts,
@@ -19,6 +21,7 @@ import {
 } from "@/lib/expense-prompts";
 import {
   archiveReminder,
+  restoreReminder,
   formatReminderSchedule,
   getActiveReminders,
   isReminderOverdue,
@@ -26,6 +29,8 @@ import {
   reminderKindLabel,
   sortReminders,
 } from "@/lib/reminders";
+import { setGoalsFabKind } from "@/lib/fab";
+import { showUndoToast } from "@/lib/toast";
 import { useTheme } from "@/lib/theme";
 import { ExpensePrompt, Goal, Reminder } from "@/lib/types";
 import { DATA_SYNCED_EVENT } from "@/lib/sync";
@@ -34,7 +39,6 @@ import { useRouter } from "expo-router";
 import { Bell, BellOff, Check, Minus, Plus } from "lucide-react-native";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Alert,
   DeviceEventEmitter,
   RefreshControl,
   ScrollView,
@@ -425,6 +429,14 @@ export default function GoalsScreen() {
   }, []);
 
   useEffect(() => {
+    setGoalsFabKind(tab);
+  }, [tab]);
+
+  useEffect(() => {
+    return () => setGoalsFabKind("goals");
+  }, []);
+
+  useEffect(() => {
     if (!isFocused) return;
     void loadGoals();
   }, [isFocused, loadGoals]);
@@ -617,19 +629,16 @@ export default function GoalsScreen() {
                   await setExpensePromptEnabled(prompt.id, enabled);
                   await refreshExpensePrompts();
                 }}
-                onDelete={() =>
-                  Alert.alert("Delete prompt?", `Remove "${prompt.title}"`, [
-                    { text: "Cancel", style: "cancel" },
-                    {
-                      text: "Delete",
-                      style: "destructive",
-                      onPress: async () => {
-                        await archiveExpensePrompt(prompt.id);
-                        await refreshExpensePrompts();
-                      },
-                    },
-                  ])
-                }
+                onDelete={async () => {
+                  const id = prompt.id;
+                  const title = prompt.title;
+                  await archiveExpensePrompt(id);
+                  await refreshExpensePrompts();
+                  showUndoToast(`"${title}" removed`, async () => {
+                    await restoreExpensePrompt(id);
+                    await refreshExpensePrompts();
+                  });
+                }}
               />
             ))
           )
@@ -677,19 +686,16 @@ export default function GoalsScreen() {
                   await markReminderDone(reminder.id);
                   await refreshReminders();
                 }}
-                onDelete={() =>
-                  Alert.alert("Delete reminder?", `Remove "${reminder.title}"`, [
-                    { text: "Cancel", style: "cancel" },
-                    {
-                      text: "Delete",
-                      style: "destructive",
-                      onPress: async () => {
-                        await archiveReminder(reminder.id);
-                        await refreshReminders();
-                      },
-                    },
-                  ])
-                }
+                onDelete={async () => {
+                  const id = reminder.id;
+                  const title = reminder.title;
+                  await archiveReminder(id);
+                  await refreshReminders();
+                  showUndoToast(`"${title}" removed`, async () => {
+                    await restoreReminder(id);
+                    await refreshReminders();
+                  });
+                }}
               />
             ))
           )
@@ -744,19 +750,16 @@ export default function GoalsScreen() {
                   params: { goalId: goal.id },
                 })
               }
-              onDelete={() =>
-                Alert.alert("Delete goal?", `Remove "${goal.title}"`, [
-                  { text: "Cancel", style: "cancel" },
-                  {
-                    text: "Delete",
-                    style: "destructive",
-                    onPress: async () => {
-                      await archiveGoal(goal.id);
-                      await updateAndResync();
-                    },
-                  },
-                ])
-              }
+              onDelete={async () => {
+                const id = goal.id;
+                const title = goal.title;
+                await archiveGoal(id);
+                await updateAndResync();
+                showUndoToast(`"${title}" removed`, async () => {
+                  await restoreGoal(id);
+                  await updateAndResync();
+                });
+              }}
             />
           ))
         )}

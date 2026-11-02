@@ -1,7 +1,7 @@
-import { supabase } from './supabase';
+import { cloudSessionIsUsable, getCloudSession, supabase } from './supabase';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { Session } from '@supabase/supabase-js';
-import { getMonthKey, Goal, GoalProgressEntry, MonthData, Reminder, Transaction, UserProfile } from './types';
+import { getMonthKey, Goal, GoalProgressEntry, MonthData, Reminder, Transaction, UserProfile, normalizeExpenseTag } from './types';
 import { parseISO } from 'date-fns';
 import { DeviceEventEmitter } from 'react-native';
 import { ensureValidTransactionId, isValidUuid } from './ids';
@@ -35,11 +35,9 @@ function emitTransactionsSynced() {
 }
 
 async function getSessionWithBriefRetry(): Promise<Session | null> {
-  const first = await supabase.auth.getSession();
-  if (first.data.session) return first.data.session;
-  await new Promise((r) => setTimeout(r, 450));
-  const second = await supabase.auth.getSession();
-  return second.data.session;
+  const session = await getCloudSession();
+  if (!session || !cloudSessionIsUsable(session)) return null;
+  return session;
 }
 
 /**
@@ -56,8 +54,16 @@ const GOALS_STORAGE_KEY = 'goals_v1';
 const GOAL_PROGRESS_STORAGE_KEY = 'goal_progress_v1';
 const REMINDERS_STORAGE_KEY = 'reminders_v1';
 
+/** True after a save confirms the expense tag column exists. False if that column is not there yet. */
+let expenseTagColumn: boolean | null = null;
+
+function missingExpenseTagColumn(error: { message?: string; code?: string } | null | undefined) {
+  if (!error) return false;
+  return /expense_tag/i.test(error.message ?? '');
+}
+
 /** Merge cloud month into local: keyed txs use cloud copy when present; id-less local txs kept. */
-function mergeMonthData(local: MonthData, cloud: MonthData): MonthData {
+function mergeMonthData(local: MonthData, cloud: MonthData, tagFromCloud: boolean): MonthData {
   const map = new Map<string, Transaction>();
   const noId: Transaction[] = [];
 
@@ -72,6 +78,7 @@ function mergeMonthData(local: MonthData, cloud: MonthData): MonthData {
     map.set(t.id, {
       ...t,
       paidWith: t.paidWith ?? localTx?.paidWith,
+      tag: tagFromCloud ? t.tag : (t.tag ?? localTx?.tag),
     });
   }
 
@@ -91,7 +98,7 @@ function mergeMonthData(local: MonthData, cloud: MonthData): MonthData {
   return { income, expenses };
 }
 
-function rowFromTransaction(userId: string, t: Transaction & { id: string }) {
+function rowFromTransaction(userId: string, t: Transaction & { id: string }, includeTag: boolean) {
   return {
     id: t.id,
     user_id: userId,
@@ -101,7 +108,25 @@ function rowFromTransaction(userId: string, t: Transaction & { id: string }) {
     note: t.note,
     date: t.date,
     updated_at: new Date().toISOString(),
+    ...(includeTag
+      ? { expense_tag: t.type === 'expense' ? (normalizeExpenseTag(t.tag) ?? null) : null }
+      : {}),
   };
+}
+
+async function upsertTransactionChunk(userId: string, rows: (Transaction & { id: string })[]) {
+  const withoutTag = rows.map((t) => rowFromTransaction(userId, t, false));
+  if (expenseTagColumn === false) {
+    return supabase.from('transactions').upsert(withoutTag, { onConflict: 'id' });
+  }
+  const withTag = rows.map((t) => rowFromTransaction(userId, t, true));
+  const first = await supabase.from('transactions').upsert(withTag, { onConflict: 'id' });
+  if (first.error && missingExpenseTagColumn(first.error)) {
+    expenseTagColumn = false;
+    return supabase.from('transactions').upsert(withoutTag, { onConflict: 'id' });
+  }
+  if (!first.error) expenseTagColumn = true;
+  return first;
 }
 
 function rowFromGoal(userId: string, goal: Goal) {
@@ -148,6 +173,7 @@ function rowFromReminder(userId: string, reminder: Reminder) {
     interval_days: reminder.intervalDays ?? null,
     interval_start_at: reminder.intervalStartAt ?? null,
     last_completed_at: reminder.lastCompletedAt ?? null,
+    fire_dates: reminder.fireDates ?? null,
     enabled: reminder.enabled,
     is_active: reminder.isActive,
     created_at: reminder.createdAt,
@@ -158,7 +184,7 @@ function rowFromReminder(userId: string, reminder: Reminder) {
 function reminderFromRow(row: Record<string, unknown>): Reminder {
   const kindRaw = String(row.kind ?? 'once');
   const kind: Reminder['kind'] =
-    kindRaw === 'monthly' || kindRaw === 'interval' ? kindRaw : 'once';
+    kindRaw === 'monthly' || kindRaw === 'interval' || kindRaw === 'multi' ? kindRaw : 'once';
   return {
     id: String(row.id),
     title: String(row.title ?? ''),
@@ -170,6 +196,7 @@ function reminderFromRow(row: Record<string, unknown>): Reminder {
     intervalDays: row.interval_days != null ? Number(row.interval_days) : undefined,
     intervalStartAt: row.interval_start_at != null ? String(row.interval_start_at) : undefined,
     lastCompletedAt: row.last_completed_at != null ? String(row.last_completed_at) : undefined,
+    fireDates: Array.isArray(row.fire_dates) ? (row.fire_dates as string[]) : undefined,
     enabled: Boolean(row.enabled),
     isActive: Boolean(row.is_active),
     createdAt: String(row.created_at ?? new Date().toISOString()),
@@ -182,9 +209,7 @@ function reminderFromRow(row: Record<string, unknown>): Reminder {
  * Rewrites legacy non-UUID ids (e.g. "4hv2n") before upload.
  */
 export const syncLocalToCloud = async (issues: SyncIssue[] = []) => {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
+  const session = await getSessionWithBriefRetry();
   if (!session) return;
 
   const userId = session.user.id;
@@ -211,16 +236,15 @@ export const syncLocalToCloud = async (issues: SyncIssue[] = []) => {
       await AsyncStorage.setItem(key, JSON.stringify({ income, expenses }));
     }
 
-    const allTransactions = [...income, ...expenses];
-    const rows = allTransactions
-      .filter((t): t is Transaction & { id: string } => isValidUuid(t.id))
-      .map((t) => rowFromTransaction(userId, t));
+    const allTransactions = [...income, ...expenses].filter(
+      (t): t is Transaction & { id: string } => isValidUuid(t.id),
+    );
 
-    for (let i = 0; i < rows.length; i += UPSERT_CHUNK_SIZE) {
-      const chunk = rows.slice(i, i + UPSERT_CHUNK_SIZE);
+    for (let i = 0; i < allTransactions.length; i += UPSERT_CHUNK_SIZE) {
+      const chunk = allTransactions.slice(i, i + UPSERT_CHUNK_SIZE);
       if (chunk.length === 0) continue;
 
-      const { error } = await supabase.from('transactions').upsert(chunk, { onConflict: 'id' });
+      const { error } = await upsertTransactionChunk(userId, chunk);
 
       if (error) collectSyncError(issues, 'Upload transactions', error);
     }
@@ -228,9 +252,7 @@ export const syncLocalToCloud = async (issues: SyncIssue[] = []) => {
 };
 
 export const syncGoalsLocalToCloud = async (issues: SyncIssue[] = []) => {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
+  const session = await getSessionWithBriefRetry();
   if (!session) return;
 
   const rawGoals = await AsyncStorage.getItem(GOALS_STORAGE_KEY);
@@ -258,9 +280,7 @@ export const syncGoalsLocalToCloud = async (issues: SyncIssue[] = []) => {
  * Fetch remote transactions and merge into local month buckets (does not delete unknown keys).
  */
 export const syncCloudToLocal = async (issues: SyncIssue[] = []) => {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
+  const session = await getSessionWithBriefRetry();
   if (!session) return;
 
   const { data: transactions, error } = await supabase
@@ -274,6 +294,9 @@ export const syncCloudToLocal = async (issues: SyncIssue[] = []) => {
   }
 
   const cloudMonths: Record<string, MonthData> = {};
+  const tagFromCloud = transactions.some((row: Record<string, unknown>) =>
+    Object.prototype.hasOwnProperty.call(row, 'expense_tag'),
+  );
 
   transactions.forEach((t: Record<string, unknown>) => {
     const date = parseISO(String(t.date));
@@ -292,6 +315,7 @@ export const syncCloudToLocal = async (issues: SyncIssue[] = []) => {
       category: t.category != null ? String(t.category) : undefined,
       type: t.type as Transaction['type'],
       paidWith: paidWithRaw === 'online' || paidWithRaw === 'cash' ? paidWithRaw : undefined,
+      tag: normalizeExpenseTag(t.expense_tag ?? t.tag),
     };
 
     if (transaction.type === 'income') {
@@ -304,7 +328,7 @@ export const syncCloudToLocal = async (issues: SyncIssue[] = []) => {
   for (const [key, cloudData] of Object.entries(cloudMonths)) {
     const raw = await AsyncStorage.getItem(key);
     const local: MonthData = raw ? JSON.parse(raw) : { income: [], expenses: [] };
-    const merged = mergeMonthData(local, cloudData);
+    const merged = mergeMonthData(local, cloudData, tagFromCloud);
     await AsyncStorage.setItem(key, JSON.stringify(merged));
   }
 
@@ -312,9 +336,7 @@ export const syncCloudToLocal = async (issues: SyncIssue[] = []) => {
 };
 
 export const syncGoalsCloudToLocal = async (issues: SyncIssue[] = []) => {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
+  const session = await getSessionWithBriefRetry();
   if (!session) return;
 
   const { data: goals, error: goalsError } = await supabase
@@ -368,9 +390,7 @@ export const syncGoalsCloudToLocal = async (issues: SyncIssue[] = []) => {
 };
 
 export const syncRemindersLocalToCloud = async (issues: SyncIssue[] = []) => {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
+  const session = await getSessionWithBriefRetry();
   if (!session) return;
 
   const rawReminders = await AsyncStorage.getItem(REMINDERS_STORAGE_KEY);
@@ -385,9 +405,7 @@ export const syncRemindersLocalToCloud = async (issues: SyncIssue[] = []) => {
 };
 
 export const syncRemindersCloudToLocal = async (issues: SyncIssue[] = []) => {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
+  const session = await getSessionWithBriefRetry();
   if (!session) return;
 
   const { data: reminders, error } = await supabase
@@ -409,15 +427,14 @@ export const pushTransaction = async (transaction: Transaction): Promise<boolean
   const tx = ensureValidTransactionId(transaction);
   if (!tx.id) return false;
 
-  const session = await getSessionWithBriefRetry();
+  const session = await getCloudSession();
   if (!session) {
     showOfflineSyncWarning();
     return false;
   }
+  if (!cloudSessionIsUsable(session)) return false;
 
-  const row = rowFromTransaction(session.user.id, tx as Transaction & { id: string });
-
-  const { error } = await supabase.from('transactions').upsert(row, { onConflict: 'id' });
+  const { error } = await upsertTransactionChunk(session.user.id, [tx as Transaction & { id: string }]);
 
   if (error) {
     console.error('Error pushing transaction:', error);
@@ -431,9 +448,7 @@ export const pushTransaction = async (transaction: Transaction): Promise<boolean
 export const patchTransaction = pushTransaction;
 
 export const deleteTransactionRemote = async (id: string) => {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
+  const session = await getSessionWithBriefRetry();
   if (!session) return;
 
   const { error } = await supabase.from('transactions').delete().eq('id', id).eq('user_id', session.user.id);
@@ -445,9 +460,7 @@ export const deleteTransactionRemote = async (id: string) => {
 };
 
 export const syncProfile = async (profile: UserProfile) => {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
+  const session = await getSessionWithBriefRetry();
   if (!session) return;
 
   const { error } = await supabase.from('profiles').upsert({

@@ -217,6 +217,20 @@ export async function archiveGoal(goalId: string): Promise<void> {
   requestSyncNow();
 }
 
+export async function restoreGoal(goalId: string): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const goals = await getGoals();
+  const updated = goals.map((goal) =>
+    goal.id === goalId ? { ...goal, isActive: true, updatedAt: nowIso } : goal,
+  );
+  await saveGoals(updated);
+  const restored = updated.find((goal) => goal.id === goalId);
+  if (restored) {
+    pushGoal(restored).catch((err) => console.error('Goal restore sync failed:', err));
+  }
+  requestSyncNow();
+}
+
 export async function getGoalById(goalId: string): Promise<Goal | null> {
   const goals = (await getGoals()).filter((goal) => goal.isActive);
   return goals.find((goal) => goal.id === goalId) ?? null;

@@ -8,8 +8,8 @@ import {
   ScrollView,
   KeyboardAvoidingView,
   Platform,
-  Alert,
   Modal,
+  DeviceEventEmitter,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter, useLocalSearchParams } from 'expo-router';
@@ -28,8 +28,7 @@ import {
   eachDayOfInterval,
   isSameMonth,
   isSameDay,
-  isToday,
-  isYesterday,
+  addDays,
   addMonths,
   subDays,
 } from 'date-fns';
@@ -61,8 +60,13 @@ import {
   type Category,
   type NoteSuggestion,
   type PaidWith,
+  type ExpenseTag,
   type Transaction,
+  EXPENSE_TAGS,
+  normalizeExpenseTag,
 } from '@/lib/storage';
+import { showUndoToast } from '@/lib/toast';
+import { TRANSACTIONS_SYNCED_EVENT } from '@/lib/sync';
 import { useTheme } from '@/lib/theme';
 import { radii } from '@/constants/designTokens';
 import { useScrollToTopOnFocus } from '@/hooks/use-scroll-to-top-on-focus';
@@ -77,6 +81,7 @@ import {
 } from '@/lib/fuel';
 import { requestPermissions, resyncNotificationSchedules } from '@/lib/notifications';
 import { savePetrolRefuelReminder } from '@/lib/reminders';
+import { deletePlannedExpense, getPlannedExpenses, savePlannedExpense } from '@/lib/planned';
 
 const ICON_MAP: Record<string, any> = {
   Fuel,
@@ -89,7 +94,7 @@ const ICON_MAP: Record<string, any> = {
   Tag,
 };
 
-type TxType = 'expense' | 'income';
+type TxType = 'expense' | 'income' | 'later';
 
 function applyTimeFrom(isoSource: string, calendarDate: Date): Date {
   const src = parseISO(isoSource);
@@ -104,13 +109,18 @@ function applyTimeFrom(isoSource: string, calendarDate: Date): Date {
 export default function AddTransactionScreen() {
   const scrollRef = useScrollToTopOnFocus();
   const router = useRouter();
-  const params = useLocalSearchParams<{ m?: string | string[]; id?: string | string[] }>();
+  const params = useLocalSearchParams<{ m?: string | string[]; id?: string | string[]; later?: string | string[] }>();
   const monthParam = typeof params.m === 'string' ? params.m : Array.isArray(params.m) ? params.m[0] : undefined;
   const idParam = typeof params.id === 'string' ? params.id : Array.isArray(params.id) ? params.id[0] : undefined;
+  const laterParam = typeof params.later === 'string' ? params.later : Array.isArray(params.later) ? params.later[0] : undefined;
   const isEditMode = !!(monthParam && idParam);
+  const isPlannedForm = laterParam === '1';
+  const isPlannedEdit = isPlannedForm && !!idParam && !monthParam;
 
-  const [type, setType] = useState<TxType>('expense');
+  const [type, setType] = useState<TxType>(laterParam === '1' ? 'later' : 'expense');
+  const [plannedLoaded, setPlannedLoaded] = useState(!isPlannedEdit);
   const [paidWith, setPaidWith] = useState<PaidWith>('cash');
+  const [expenseTag, setExpenseTag] = useState<ExpenseTag | undefined>(undefined);
   const [selectedCategory, setSelectedCategory] = useState<Category | null>(null);
   const [note, setNote] = useState('');
   const [amount, setAmount] = useState('');
@@ -157,6 +167,7 @@ export default function AddTransactionScreen() {
       setOriginalTx(found);
       setType(found.type);
       setPaidWith(found.paidWith === 'online' ? 'online' : 'cash');
+      setExpenseTag(found.type === 'expense' ? normalizeExpenseTag(found.tag) : undefined);
       setSelectedCategory(found.category ?? null);
       setNote(found.note ?? '');
       setAmount(String(found.amount));
@@ -167,6 +178,28 @@ export default function AddTransactionScreen() {
     };
   }, [isEditMode, monthParam, idParam]);
 
+  useEffect(() => {
+    if (!isPlannedEdit || !idParam) return;
+    let cancelled = false;
+    (async () => {
+      const found = (await getPlannedExpenses()).find((item) => item.id === idParam);
+      if (cancelled) return;
+      if (!found) {
+        setEditLoadFailed(true);
+        return;
+      }
+      setType('later');
+      setSelectedCategory(found.category ?? null);
+      setNote(found.note ?? '');
+      setAmount(String(found.amount));
+      setTxDate(parseISO(found.date));
+      setPlannedLoaded(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isPlannedEdit, idParam]);
+
   const formatSuggestionAmount = (value: number) => {
     if (Number.isInteger(value)) return `${value}`;
     return value.toFixed(2);
@@ -176,7 +209,7 @@ export default function AddTransactionScreen() {
   useEffect(() => {
     const query = note.trim().toLowerCase();
     const scopedByCategory = allRecentNotes.filter((s) => {
-      if (type !== 'expense') return true;
+      if (type === 'income') return true;
       if (!selectedCategory) return false;
       return s.category === selectedCategory;
     });
@@ -195,7 +228,7 @@ export default function AddTransactionScreen() {
 
   useEffect(() => {
     const shouldShowCategoryHistory =
-      type === 'expense' &&
+      type !== 'income' &&
       !!selectedCategory &&
       note.trim().length === 0;
     setShowSuggestions((isNoteFocused || shouldShowCategoryHistory) && filteredNotes.length > 0);
@@ -256,22 +289,49 @@ export default function AddTransactionScreen() {
   const todayDate = new Date();
   const yesterdayDate = subDays(todayDate, 1);
   const dayBeforeYesterdayDate = subDays(todayDate, 2);
-  const txIsToday = isToday(txDate);
-  const txIsYesterday = isYesterday(txDate);
-  const txIsDayBeforeYesterday = isSameDay(txDate, dayBeforeYesterdayDate);
+  const quickPicks =
+    type === 'later'
+      ? [
+          { label: 'Today', date: todayDate },
+          { label: 'Tomorrow', date: addDays(todayDate, 1) },
+          { label: format(addDays(todayDate, 7), 'd MMM'), date: addDays(todayDate, 7) },
+        ]
+      : [
+          { label: format(dayBeforeYesterdayDate, 'd - MMM'), date: dayBeforeYesterdayDate },
+          { label: 'Today', date: todayDate },
+          { label: 'Yesterday', date: yesterdayDate },
+        ];
 
   const persistCurrent = async () => {
     if (isEditMode && !originalTx) return false;
+    if (isPlannedEdit && !plannedLoaded) return false;
     const parsed = parseFloat(amount);
     if (!parsed || isNaN(parsed)) return false;
-    if (type === 'expense' && !selectedCategory) return false;
+    if (type !== 'income' && !selectedCategory) return false;
 
     const isoDate =
       isEditMode && originalTx
         ? applyTimeFrom(originalTx.date, txDate).toISOString()
         : applyTimeFrom(new Date().toISOString(), txDate).toISOString();
 
-    const paidWithValue: PaidWith | undefined = type === 'expense' ? paidWith : undefined;
+    if (type === 'later') {
+      await savePlannedExpense({
+        id: isPlannedEdit ? idParam : undefined,
+        amount: parsed,
+        date: isoDate,
+        note: note.trim() || undefined,
+        category: selectedCategory!,
+      });
+      return true;
+    }
+
+    if (isPlannedEdit && idParam) {
+      await deletePlannedExpense(idParam);
+    }
+
+    const kind = type === 'income' ? 'income' : 'expense';
+    const paidWithValue: PaidWith | undefined = kind === 'expense' ? paidWith : undefined;
+    const tagValue: ExpenseTag | undefined = kind === 'expense' ? expenseTag : undefined;
 
     if (isEditMode && originalTx) {
       await updateTransaction(originalTx, {
@@ -279,22 +339,24 @@ export default function AddTransactionScreen() {
         amount: parsed,
         date: isoDate,
         note: note.trim() || undefined,
-        category: type === 'expense' ? selectedCategory! : undefined,
-        type,
+        category: kind === 'expense' ? selectedCategory! : undefined,
+        type: kind,
         paidWith: paidWithValue,
+        tag: tagValue,
       });
     } else {
       await saveTransaction(parseISO(isoDate), {
         amount: parsed,
         date: isoDate,
         note: note.trim() || undefined,
-        category: type === 'expense' ? selectedCategory! : undefined,
-        type,
+        category: kind === 'expense' ? selectedCategory! : undefined,
+        type: kind,
         paidWith: paidWithValue,
+        tag: tagValue,
       });
     }
 
-    if (type === 'expense' && isPetrolCategory(selectedCategory) && refuelDate) {
+    if (kind === 'expense' && isPetrolCategory(selectedCategory) && refuelDate) {
       try {
         await savePetrolRefuelReminder(refuelDate);
         const hasPermission = await requestPermissions();
@@ -315,9 +377,10 @@ export default function AddTransactionScreen() {
       const saved = await persistCurrent();
       if (!saved) return;
 
-      if (addAnother && !isEditMode) {
+      if (addAnother && !isEditMode && !isPlannedEdit) {
         setNote('');
         setAmount('');
+        setExpenseTag(undefined);
         setRefuelTouched(false);
         const notes = await getRecentNotes();
         setAllRecentNotes(notes);
@@ -332,35 +395,46 @@ export default function AddTransactionScreen() {
     }
   };
 
-  const handleDelete = () => {
+  const handleDelete = async () => {
+    if (isPlannedEdit && idParam && type === 'later') {
+      const snapshot = (await getPlannedExpenses()).find((item) => item.id === idParam);
+      await deletePlannedExpense(idParam);
+      router.replace('/(tabs)');
+      if (snapshot) {
+        showUndoToast('Upcoming item removed', async () => {
+          await savePlannedExpense(snapshot);
+        });
+      }
+      return;
+    }
     if (!originalTx) return;
-    Alert.alert('Delete transaction', 'This cannot be undone.', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Delete',
-        style: 'destructive',
-        onPress: async () => {
-          await deleteTransaction(originalTx);
-          router.replace('/(tabs)');
-        },
-      },
-    ]);
+    const txToDelete = originalTx;
+    await deleteTransaction(txToDelete);
+    router.replace('/(tabs)');
+    showUndoToast('Transaction removed', async () => {
+      await saveTransaction(parseISO(txToDelete.date), txToDelete);
+      DeviceEventEmitter.emit(TRANSACTIONS_SYNCED_EVENT);
+    });
   };
 
   const canSave =
     amount &&
     parseFloat(amount) > 0 &&
     (type === 'income' || selectedCategory) &&
-    (!isEditMode || originalTx);
+    (!isEditMode || originalTx) &&
+    (!isPlannedEdit || plannedLoaded);
+  const isEditingRecord = isEditMode || isPlannedEdit;
 
-  if (isEditMode && editLoadFailed) {
+  if ((isEditMode || isPlannedEdit) && editLoadFailed) {
     return (
       <SafeAreaView style={[styles.container, { backgroundColor: colors.bg }]}>
         <View style={[styles.header, { borderBottomColor: colors.border }]}>
           <TouchableOpacity onPress={() => router.back()} style={[styles.closeBtn, { backgroundColor: colors.card2 }]}>
             <X size={20} color={colors.subtext} />
           </TouchableOpacity>
-          <Text style={[styles.headerTitle, { color: colors.text }]}>Edit Transaction</Text>
+          <Text style={[styles.headerTitle, { color: colors.text }]}>
+            {isPlannedEdit ? 'Edit item' : 'Edit Transaction'}
+          </Text>
           <View style={{ width: 36 }} />
         </View>
         <View style={{ padding: 24 }}>
@@ -384,7 +458,7 @@ export default function AddTransactionScreen() {
             <X size={20} color={colors.subtext} />
           </TouchableOpacity>
           <Text style={[styles.headerTitle, { color: colors.text }]}>
-            {isEditMode ? 'Edit Transaction' : 'Add Transaction'}
+            {isPlannedEdit ? 'Edit item' : isPlannedForm ? 'Add item' : isEditMode ? 'Edit Transaction' : 'Add Transaction'}
           </Text>
           <View style={{ width: 36 }} />
         </View>
@@ -396,6 +470,7 @@ export default function AddTransactionScreen() {
           keyboardShouldPersistTaps="handled"
         >
           {/* Type Toggle */}
+          {!isPlannedForm ? (
           <View style={[styles.toggleContainer, { backgroundColor: colors.card }]}>
             <TouchableOpacity
               style={[
@@ -434,9 +509,13 @@ export default function AddTransactionScreen() {
               </Text>
             </TouchableOpacity>
           </View>
+          ) : null}
+          {isPlannedForm ? (
+            <Text style={[styles.laterHint, { color: colors.muted }]}>This stays off your balance.</Text>
+          ) : null}
 
-          {/* Category Grid (only for expense) */}
-          {type === 'expense' && (
+          {/* Category */}
+          {type !== 'income' && (
             <View style={styles.section}>
               <Text style={[styles.sectionLabel, { color: colors.muted }]}>Category</Text>
               
@@ -497,7 +576,7 @@ export default function AddTransactionScreen() {
                   </View>
                 )}
               </View>
-              {isPetrolCategory(selectedCategory) ? (
+              {type === 'expense' && isPetrolCategory(selectedCategory) ? (
                 <View style={styles.fuelBlock}>
                   <Text style={[styles.fuelHint, { color: colors.subtext }]}>
                     {formatPetrolDays(parseFloat(amount))}
@@ -569,6 +648,41 @@ export default function AddTransactionScreen() {
             </View>
           )}
 
+          {type === 'expense' && (
+            <View style={styles.section}>
+              <Text style={[styles.sectionLabel, { color: colors.muted }]}>Tag (optional)</Text>
+              <View style={styles.tagRow}>
+                {EXPENSE_TAGS.map((item) => {
+                  const selected = expenseTag === item.id;
+                  return (
+                    <TouchableOpacity
+                      key={item.id}
+                      style={[
+                        styles.tagChip,
+                        {
+                          backgroundColor: selected ? colors.primaryMuted : colors.card,
+                          borderColor: selected ? colors.heading : colors.border,
+                        },
+                      ]}
+                      onPress={() => setExpenseTag(selected ? undefined : item.id)}
+                      activeOpacity={0.8}
+                    >
+                      <Text
+                        style={[
+                          styles.tagChipText,
+                          { color: selected ? colors.heading : colors.muted },
+                          selected && { fontWeight: '800' },
+                        ]}
+                      >
+                        {item.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+          )}
+
           {/* Income icon hint */}
           {type === 'income' && (
             <View style={styles.incomeHint}>
@@ -585,7 +699,7 @@ export default function AddTransactionScreen() {
             <TextInput
               ref={noteRef}
               style={[styles.noteInput, { backgroundColor: colors.card, color: colors.text, borderColor: colors.border }]}
-              placeholder={type === 'expense' ? 'e.g. Filled up tank' : 'e.g. Monthly salary'}
+              placeholder={isPlannedForm ? 'e.g. Rent, school fee' : type === 'income' ? 'e.g. Monthly salary' : 'e.g. Filled up tank'}
               placeholderTextColor={colors.placeholder}
               value={note}
               onChangeText={setNote}
@@ -597,7 +711,7 @@ export default function AddTransactionScreen() {
             {showSuggestions && (
               <View style={styles.suggestionsContainer}>
                 <Text style={[styles.suggestionTitle, { color: colors.muted }]}>
-                  {type === 'expense' && selectedCategory ? 'Recent in this category' : 'Suggested notes'}
+                  {type !== 'income' && selectedCategory ? 'Recent in this category' : 'Suggested notes'}
                 </Text>
                 <View style={styles.suggestionBadgeWrap}>
                   {filteredNotes.map((suggestion, idx) => (
@@ -640,6 +754,7 @@ export default function AddTransactionScreen() {
           </View>
 
           {/* Date */}
+          {!isPlannedForm ? (
           <View style={styles.section}>
             <Text style={[styles.sectionLabel, { color: colors.muted }]}>Date</Text>
             <TouchableOpacity
@@ -650,63 +765,31 @@ export default function AddTransactionScreen() {
               <Text style={{ color: colors.text, fontSize: 15 }}>{format(txDate, 'EEEE, MMM d, yyyy')}</Text>
             </TouchableOpacity>
             <View style={styles.dateQuickRow}>
-              <TouchableOpacity
-                style={[
-                  styles.dateQuickChip,
-                  { backgroundColor: colors.card2, borderColor: colors.border },
-                  txIsDayBeforeYesterday && { backgroundColor: colors.primaryMuted, borderColor: colors.primary },
-                ]}
-                onPress={() => applyCalendarDay(dayBeforeYesterdayDate)}
-                activeOpacity={0.8}
-              >
-                <Text
-                  style={[
-                    styles.dateQuickChipText,
-                    { color: colors.subtext },
-                    txIsDayBeforeYesterday && { color: colors.heading, fontWeight: '800' },
-                  ]}
-                >
-                  {format(dayBeforeYesterdayDate, 'd - MMM')}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[
-                  styles.dateQuickChip,
-                  { backgroundColor: colors.card2, borderColor: colors.border },
-                  txIsToday && { backgroundColor: colors.primaryMuted, borderColor: colors.primary },
-                ]}
-                onPress={() => applyCalendarDay(todayDate)}
-                activeOpacity={0.8}
-              >
-                <Text
-                  style={[
-                    styles.dateQuickChipText,
-                    { color: colors.subtext },
-                    txIsToday && { color: colors.heading, fontWeight: '800' },
-                  ]}
-                >
-                  Today
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[
-                  styles.dateQuickChip,
-                  { backgroundColor: colors.card2, borderColor: colors.border },
-                  txIsYesterday && { backgroundColor: colors.primaryMuted, borderColor: colors.primary },
-                ]}
-                onPress={() => applyCalendarDay(yesterdayDate)}
-                activeOpacity={0.8}
-              >
-                <Text
-                  style={[
-                    styles.dateQuickChipText,
-                    { color: colors.subtext },
-                    txIsYesterday && { color: colors.heading, fontWeight: '800' },
-                  ]}
-                >
-                  Yesterday
-                </Text>
-              </TouchableOpacity>
+              {quickPicks.map((pick) => {
+                const selected = isSameDay(txDate, pick.date);
+                return (
+                  <TouchableOpacity
+                    key={pick.label}
+                    style={[
+                      styles.dateQuickChip,
+                      { backgroundColor: colors.card2, borderColor: colors.border },
+                      selected && { backgroundColor: colors.primaryMuted, borderColor: colors.primary },
+                    ]}
+                    onPress={() => applyCalendarDay(pick.date)}
+                    activeOpacity={0.8}
+                  >
+                    <Text
+                      style={[
+                        styles.dateQuickChipText,
+                        { color: colors.subtext },
+                        selected && { color: colors.heading, fontWeight: '800' },
+                      ]}
+                    >
+                      {pick.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
             </View>
             <Modal visible={showDatePicker} transparent animationType="fade">
               <View style={styles.dateModalOverlay}>
@@ -792,10 +875,11 @@ export default function AddTransactionScreen() {
               </View>
             </Modal>
           </View>
+          ) : null}
 
           {/* Save buttons */}
-          <View style={isEditMode ? undefined : styles.saveRow}>
-            {!isEditMode ? (
+          <View style={isEditingRecord ? undefined : styles.saveRow}>
+            {!isEditingRecord ? (
               <TouchableOpacity
                 style={[
                   styles.saveBtn,
@@ -822,9 +906,9 @@ export default function AddTransactionScreen() {
             ) : null}
 
             <TouchableOpacity
-              style={[
+                style={[
                 styles.saveBtn,
-                !isEditMode && styles.saveBtnInRow,
+                !isEditingRecord && styles.saveBtnInRow,
                 canSave && { backgroundColor: colors.primary },
                 !canSave && [styles.saveBtnDisabled, { backgroundColor: colors.card }],
               ]}
@@ -842,16 +926,18 @@ export default function AddTransactionScreen() {
               >
                 {saving && saveAction !== 'add'
                   ? 'Saving…'
-                  : isEditMode
+                  : isEditingRecord
                     ? 'Save changes'
                     : 'Save'}
               </Text>
             </TouchableOpacity>
           </View>
 
-          {isEditMode && originalTx ? (
+          {(isEditMode && originalTx) || (isPlannedEdit && plannedLoaded && type === 'later') ? (
             <TouchableOpacity style={styles.deleteBtn} onPress={handleDelete} activeOpacity={0.85}>
-              <Text style={styles.deleteBtnText}>Delete transaction</Text>
+              <Text style={styles.deleteBtnText}>
+                {isPlannedForm ? 'Delete' : 'Delete transaction'}
+              </Text>
             </TouchableOpacity>
           ) : null}
         </ScrollView>
@@ -911,13 +997,32 @@ const styles = StyleSheet.create({
     borderRadius: radii.pill,
   },
   toggleText: {
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: '600',
+  },
+  laterHint: {
+    fontSize: 13,
+    marginBottom: 20,
   },
   paidWithInner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+  },
+  tagRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  tagChip: {
+    flex: 1,
+    paddingVertical: 11,
+    alignItems: 'center',
+    borderRadius: radii.pill,
+    borderWidth: 1,
+  },
+  tagChipText: {
+    fontSize: 13,
+    fontWeight: '600',
   },
   // Section
   section: {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -22,6 +22,8 @@ import {
   getSummaries,
   getCurrencySymbol,
   resolvePaidWith,
+  EXPENSE_TAGS,
+  expenseTagLabel,
   type MonthData,
   type Transaction,
 } from '@/lib/storage';
@@ -29,6 +31,7 @@ import { getActiveGoals, getGoalProgress } from '@/lib/goals';
 import { iconForCategory, colorForCategory } from '@/components/category-icon';
 
 import { useTheme } from '@/lib/theme';
+import { REPORT_PRINT_EVENT } from '@/lib/fab';
 import { DATA_SYNCED_EVENT } from '@/lib/sync';
 import { useScrollToTopOnFocus } from '@/hooks/use-scroll-to-top-on-focus';
 
@@ -93,6 +96,11 @@ export default function ReportsScreen() {
   };
 
   const { totalIncome, totalExpenses, balance } = getSummaries(data);
+  const tagTotals = EXPENSE_TAGS.map((item) => {
+    const matches = data.expenses.filter((t) => t.tag === item.id);
+    const total = matches.reduce((sum, t) => sum + t.amount, 0);
+    return { ...item, total, count: matches.length };
+  }).filter((item) => item.count > 0);
 
   const allTx: Transaction[] = [
     ...data.income.map((t) => ({ ...t, type: 'income' as const })),
@@ -130,7 +138,7 @@ export default function ReportsScreen() {
             ${allTx.map(t => `
               <tr>
                 <td>${format(new Date(t.date), 'MMM dd')}</td>
-                <td>${t.type === 'income' ? 'Income' : t.category || 'Expense'}</td>
+                <td>${t.type === 'income' ? 'Income' : [t.category || 'Expense', expenseTagLabel(t.tag)].filter(Boolean).join(' · ')}</td>
                 <td>${t.note || '-'}</td>
                 <td class="${t.type === 'income' ? 'inc' : 'exp'}">${t.type === 'income' ? '+' : '-'}${currencySymbol}${t.amount.toFixed(2)}</td>
               </tr>
@@ -205,6 +213,108 @@ export default function ReportsScreen() {
       setExporting(false);
     }
   };
+
+  const handlePrint = async () => {
+    if (exporting) return;
+    setExporting(true);
+    const currencySymbol = await getCurrencySymbol();
+    const monthLabel = format(currentDate, 'MMMM yyyy');
+    const transactionRows =
+      allTx.length === 0
+        ? '<p>No transactions for this month.</p>'
+        : `
+          <table>
+            <thead><tr><th>Date</th><th>Type / Category</th><th>Note</th><th>Amount</th></tr></thead>
+            <tbody>
+              ${allTx
+                .map(
+                  (t) => `
+                <tr>
+                  <td>${format(new Date(t.date), 'MMM dd')}</td>
+                  <td>${t.type === 'income' ? 'Income' : [t.category || 'Expense', expenseTagLabel(t.tag)].filter(Boolean).join(' · ')}</td>
+                  <td>${t.note || '-'}</td>
+                  <td class="${t.type === 'income' ? 'inc' : 'exp'}">${t.type === 'income' ? '+' : '-'}${currencySymbol}${t.amount.toFixed(2)}</td>
+                </tr>
+              `,
+                )
+                .join('')}
+            </tbody>
+          </table>
+        `;
+    const goalTable =
+      goalRows.length === 0
+        ? '<p>No goal data for this month.</p>'
+        : `
+          <table>
+            <thead><tr><th>Goal</th><th>Done</th><th>Target</th><th>Completion</th></tr></thead>
+            <tbody>
+              ${goalRows
+                .map(
+                  (g) => `
+                <tr>
+                  <td>${(g.emoji ? `${g.emoji} ` : '') + g.title}</td>
+                  <td>${g.done}</td>
+                  <td>${g.targetCount}</td>
+                  <td>${g.percent.toFixed(0)}%</td>
+                </tr>
+              `,
+                )
+                .join('')}
+            </tbody>
+          </table>
+        `;
+    const html = `
+      <html><head><style>
+        body { font-family: Helvetica, sans-serif; padding: 40px; color: #111; }
+        h1 { color: #2A6174; margin-bottom: 4px; }
+        h2 { margin-top: 28px; font-size: 16px; color: #2A6174; }
+        .sub { color: #666; margin-bottom: 30px; }
+        .summary { display:flex; gap:16px; margin-bottom:30px; }
+        .card { flex:1; background:#f4f4f4; border-radius:10px; padding:16px; text-align:center; }
+        .card h3 { margin:0 0 8px; font-size:12px; color:#777; }
+        .card p { margin:0; font-size:22px; font-weight:bold; }
+        table { width:100%; border-collapse:collapse; font-size:13px; }
+        th { text-align:left; padding:10px 8px; border-bottom:2px solid #eee; color:#444; }
+        td { padding:10px 8px; border-bottom:1px solid #f0f0f0; }
+        .inc { color:#2A6174; font-weight:bold; }
+        .exp { color:#EF4444; font-weight:bold; }
+      </style></head><body>
+        <h1>WalletWatch Report</h1>
+        <p class="sub">${monthLabel}</p>
+        <div class="summary">
+          <div class="card"><h3>Income</h3><p style="color:#2A6174">${currencySymbol}${totalIncome.toFixed(2)}</p></div>
+          <div class="card"><h3>Expenses</h3><p style="color:#EF4444">${currencySymbol}${totalExpenses.toFixed(2)}</p></div>
+          <div class="card"><h3>Balance</h3><p>${currencySymbol}${balance.toFixed(2)}</p></div>
+        </div>
+        <h2>Transactions</h2>
+        ${transactionRows}
+        <h2>Goal progress</h2>
+        ${goalTable}
+      </body></html>
+    `;
+    try {
+      if (Platform.OS === 'web') {
+        openReportInBrowser(html);
+        return;
+      }
+      const { uri } = await Print.printToFileAsync({ html });
+      await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: 'Print report' });
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const printReportRef = useRef(handlePrint);
+  printReportRef.current = handlePrint;
+
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener(REPORT_PRINT_EVENT, () => {
+      void printReportRef.current();
+    });
+    return () => sub.remove();
+  }, []);
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: colors.bg }]} edges={['top']}>
@@ -282,6 +392,20 @@ export default function ReportsScreen() {
           </View>
         </View>
 
+        {tagTotals.length > 0 ? (
+          <View style={styles.tagSummary}>
+            {tagTotals.map((item) => (
+              <View
+                key={item.id}
+                style={[styles.tagSummaryChip, { backgroundColor: colors.card, borderColor: colors.border }]}
+              >
+                <Text style={[styles.summaryLabel, { color: colors.muted }]}>{item.label}</Text>
+                <Text style={[styles.tagSummaryValue, { color: colors.text }]}>{item.total.toFixed(0)}</Text>
+              </View>
+            ))}
+          </View>
+        ) : null}
+
         {/* Transactions */}
         <Text style={[styles.sectionTitle, { color: colors.text }]}>Transactions</Text>
 
@@ -307,9 +431,13 @@ export default function ReportsScreen() {
                   ? colorForCategory(t.category)
                   : '#EF4444';
                 const noteText = t.note || format(new Date(t.date), 'MMM d, h:mm a');
-                const subtitle = paidWith
-                  ? `${paidWith === 'online' ? 'Online' : 'Cash'} · ${noteText}`
-                  : noteText;
+                const subtitle = [
+                  paidWith ? (paidWith === 'online' ? 'Online' : 'Cash') : '',
+                  expenseTagLabel(t.tag),
+                  noteText,
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
 
                 return (
                   <TouchableOpacity
@@ -434,7 +562,16 @@ const styles = StyleSheet.create({
     minWidth: 140,
     textAlign: 'center',
   },
-  summaryRow: { flexDirection: 'row', gap: 10, marginBottom: 24 },
+  summaryRow: { flexDirection: 'row', gap: 10, marginBottom: 12 },
+  tagSummary: { flexDirection: 'row', gap: 10, marginBottom: 24 },
+  tagSummaryChip: {
+    flex: 1,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
+  tagSummaryValue: { fontSize: 16, fontWeight: '700', marginTop: 2 },
   summaryCard: {
     flex: 1,
     borderRadius: 14,

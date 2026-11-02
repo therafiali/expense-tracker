@@ -15,7 +15,8 @@ major_version = 15
 port = 54323
 api_url = "http://localhost"
 
-[inbucket]
+[local_smtp]
+enabled = true
 port = 54324
 smtp_port = 54325
 pop3_port = 54326
@@ -35,3 +36,13 @@ enable_signup = true
 enable_signup = true
 double_confirm_changes = true
 enable_confirmations = false
+
+[functions.chat]
+# The signed-in check happens inside the function. Gateway JWT checks reject this project's keys.
+verify_jwt = false
+
+[functions.tip]
+verify_jwt = false
+
+[functions.tip-dispatch]
+verify_jwt = false

@@ -20,11 +20,12 @@ import {
   format,
   isSameDay,
   isSameMonth,
+  startOfDay,
   startOfMonth,
   startOfWeek,
 } from "date-fns";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { Calendar, CalendarClock, Timer } from "lucide-react-native";
+import { Calendar, CalendarClock, CalendarDays, Timer, Trash2 } from "lucide-react-native";
 import React, { useEffect, useMemo, useState } from "react";
 import {
   Alert,
@@ -54,6 +55,12 @@ const KINDS: Array<{
     Icon: Calendar,
   },
   {
+    id: "multi",
+    title: "Multiple dates",
+    subtitle: "Quizzes, sessions, or any list of dates",
+    Icon: CalendarDays,
+  },
+  {
     id: "monthly",
     title: "Every month",
     subtitle: "Same date each month",
@@ -72,6 +79,11 @@ const MONTH_DAYS = Array.from({ length: 31 }, (_, index) => index + 1);
 
 function padTime(hour: number, minute: number): string {
   return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+function localCalendarDate(iso: string): Date {
+  const parsed = new Date(iso);
+  return startOfDay(parsed);
 }
 
 function bumpTime(time: string, field: "hour" | "minute", delta: number): string {
@@ -98,6 +110,9 @@ export default function AddReminderScreen() {
   const [onceDate, setOnceDate] = useState(() => addDays(new Date(), 1));
   const [monthDay, setMonthDay] = useState(() => new Date().getDate());
   const [intervalDays, setIntervalDays] = useState("20");
+  // multi-date state
+  const [fireDates, setFireDates] = useState<Date[]>([]);
+  const [editingDateIndex, setEditingDateIndex] = useState<number | null>(null);
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
   const [showDatePicker, setShowDatePicker] = useState(false);
@@ -106,7 +121,11 @@ export default function AddReminderScreen() {
   );
 
   useEffect(() => {
-    if (!isEdit || !reminderId) return;
+    if (!isEdit || !reminderId) {
+      setFireDates([]);
+      setEditingDateIndex(null);
+      return;
+    }
     getReminderById(reminderId).then((reminder) => {
       if (!reminder) return;
       setTitle(reminder.title);
@@ -114,13 +133,23 @@ export default function AddReminderScreen() {
       setKind(reminder.kind);
       setTime(reminder.time);
       setEnabled(reminder.enabled);
-      if (reminder.fireAt) {
-        const parsed = new Date(reminder.fireAt);
+      setEditingDateIndex(null);
+      if (reminder.kind === "once" && reminder.fireAt) {
+        const parsed = localCalendarDate(reminder.fireAt);
         setOnceDate(parsed);
         setCalendarMonth(startOfMonth(parsed));
       }
-      if (reminder.monthDay) setMonthDay(reminder.monthDay);
-      if (reminder.intervalDays) setIntervalDays(String(reminder.intervalDays));
+      if (reminder.kind === "monthly" && reminder.monthDay) {
+        setMonthDay(reminder.monthDay);
+      }
+      if (reminder.kind === "interval" && reminder.intervalDays) {
+        setIntervalDays(String(reminder.intervalDays));
+      }
+      if (reminder.kind === "multi" && reminder.fireDates?.length) {
+        setFireDates(reminder.fireDates.map((d) => localCalendarDate(d)));
+      } else {
+        setFireDates([]);
+      }
     });
   }, [isEdit, reminderId]);
 
@@ -142,6 +171,11 @@ export default function AddReminderScreen() {
       return;
     }
 
+    if (kind === "multi" && fireDates.length === 0) {
+      Alert.alert("Add at least one date", "Add one or more dates for this reminder.");
+      return;
+    }
+
     setSaving(true);
     await upsertReminder({
       id: isEdit ? reminderId : undefined,
@@ -152,6 +186,10 @@ export default function AddReminderScreen() {
       fireAt: kind === "once" ? fireDate.toISOString() : undefined,
       monthDay: kind === "monthly" ? monthDay : undefined,
       intervalDays: kind === "interval" ? parsedIntervalDays : undefined,
+      fireDates:
+        kind === "multi"
+          ? fireDates.map((d) => applyTime(d, time).toISOString())
+          : undefined,
       enabled,
     });
 
@@ -188,7 +226,7 @@ export default function AddReminderScreen() {
             {isEdit ? "Edit Reminder" : "New Reminder"}
           </Text>
           <Text style={[styles.subtitle, { color: colors.muted }]}>
-            One-time, monthly, or every few days
+            One-time, multiple dates, monthly, or every few days
           </Text>
 
           <View style={styles.kindList}>
@@ -272,6 +310,77 @@ export default function AddReminderScreen() {
                 },
               ]}
             />
+
+            {kind === "multi" ? (
+              <>
+                <Text style={[styles.label, { color: colors.text }]}>Dates</Text>
+                <Text style={[styles.helperText, { color: colors.muted }]}>
+                  Add each date separately — e.g. one per quiz or session.
+                </Text>
+                {fireDates
+                  .map((date, sortedIdx) => ({ date, sortedIdx }))
+                  .sort((a, b) => a.date.getTime() - b.date.getTime())
+                  .map(({ date, sortedIdx }, idx) => {
+                    return (
+                      <View
+                        key={`${sortedIdx}-${date.getTime()}`}
+                        style={[
+                          styles.multiDateRow,
+                          { backgroundColor: colors.card2, borderColor: colors.border },
+                        ]}
+                      >
+                        <View style={styles.multiDateBadge}>
+                          <Text style={[styles.multiDateBadgeText, { color: colors.muted }]}>
+                            {idx + 1}
+                          </Text>
+                        </View>
+                        <TouchableOpacity
+                          style={{ flex: 1 }}
+                          onPress={() => {
+                            setEditingDateIndex(sortedIdx);
+                            setCalendarMonth(startOfMonth(date));
+                            setShowDatePicker(true);
+                          }}
+                        >
+                          <Text style={[styles.multiDateText, { color: colors.text }]}>
+                            {format(date, "EEE, d MMMM yyyy")}
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          onPress={() =>
+                            setFireDates((prev) => prev.filter((_, i) => i !== sortedIdx))
+                          }
+                          style={[styles.multiDateDelete, { backgroundColor: colors.card3 }]}
+                        >
+                          <Trash2 size={14} color={colors.muted} />
+                        </TouchableOpacity>
+                      </View>
+                    );
+                  })}
+                <TouchableOpacity
+                  onPress={() => {
+                    const last =
+                      fireDates.length > 0
+                        ? fireDates.reduce((a, b) => (a.getTime() > b.getTime() ? a : b))
+                        : startOfDay(new Date());
+                    const next = startOfDay(addDays(last, 7));
+                    const newIndex = fireDates.length;
+                    setFireDates((prev) => [...prev, next]);
+                    setEditingDateIndex(newIndex);
+                    setCalendarMonth(startOfMonth(next));
+                    setShowDatePicker(true);
+                  }}
+                  style={[
+                    styles.addDateBtn,
+                    { backgroundColor: colors.primaryMuted, borderColor: colors.primary },
+                  ]}
+                >
+                  <Text style={[styles.addDateBtnText, { color: colors.primary }]}>
+                    + Add date
+                  </Text>
+                </TouchableOpacity>
+              </>
+            ) : null}
 
             {kind === "once" ? (
               <>
@@ -566,7 +675,13 @@ export default function AddReminderScreen() {
           <TouchableOpacity
             style={StyleSheet.absoluteFillObject}
             activeOpacity={1}
-            onPress={() => setShowDatePicker(false)}
+            onPress={() => {
+              if (editingDateIndex !== null) {
+                setFireDates((prev) => prev.filter((_, i) => i !== editingDateIndex));
+                setEditingDateIndex(null);
+              }
+              setShowDatePicker(false);
+            }}
           />
           <View
             style={[
@@ -617,7 +732,14 @@ export default function AddReminderScreen() {
                 <View key={wi} style={styles.calendarWeek}>
                   {week.map((day, di) => {
                     const inMonth = isSameMonth(day, calendarMonth);
-                    const selected = isSameDay(day, onceDate);
+                    const editingMultiDate =
+                      editingDateIndex !== null
+                        ? fireDates[editingDateIndex]
+                        : null;
+                    const selected =
+                      editingMultiDate != null
+                        ? isSameDay(day, editingMultiDate)
+                        : kind === "once" && isSameDay(day, onceDate);
                     return (
                       <TouchableOpacity
                         key={di}
@@ -629,7 +751,16 @@ export default function AddReminderScreen() {
                           },
                         ]}
                         onPress={() => {
-                          setOnceDate(day);
+                          if (editingDateIndex !== null) {
+                            setFireDates((prev) => {
+                              const next = [...prev];
+                              next[editingDateIndex] = startOfDay(day);
+                              return next;
+                            });
+                            setEditingDateIndex(null);
+                          } else {
+                            setOnceDate(startOfDay(day));
+                          }
                           setShowDatePicker(false);
                         }}
                       >
@@ -657,7 +788,14 @@ export default function AddReminderScreen() {
             })()}
             <TouchableOpacity
               style={[styles.dateModalClose, { backgroundColor: colors.card2 }]}
-              onPress={() => setShowDatePicker(false)}
+              onPress={() => {
+                if (editingDateIndex !== null) {
+                  // remove the placeholder date if user cancels a fresh add
+                  setFireDates((prev) => prev.filter((_, i) => i !== editingDateIndex));
+                  setEditingDateIndex(null);
+                }
+                setShowDatePicker(false);
+              }}
             >
               <Text style={[styles.dateModalCloseText, { color: colors.subtext }]}>
                 Cancel
@@ -823,4 +961,38 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   dateModalCloseText: { fontSize: 15, fontWeight: "600" },
+  multiDateRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderWidth: 1,
+    borderRadius: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 10,
+    marginBottom: 8,
+    gap: 10,
+  },
+  multiDateBadge: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  multiDateBadgeText: { fontSize: 11, fontWeight: "700" },
+  multiDateText: { fontSize: 14, fontWeight: "600" },
+  multiDateDelete: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  addDateBtn: {
+    borderWidth: 1,
+    borderRadius: 14,
+    paddingVertical: 11,
+    alignItems: "center",
+    marginTop: 4,
+  },
+  addDateBtnText: { fontSize: 14, fontWeight: "700" },
 });

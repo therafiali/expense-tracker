@@ -278,6 +278,37 @@ export async function resyncNotificationSchedules() {
   for (const prompt of expensePrompts) {
     await scheduleExpensePrompt(prompt);
   }
+  try {
+    const { rescheduleSavedDailyTip } = await import('./dailyTip');
+    await rescheduleSavedDailyTip();
+  } catch (e) {
+    console.warn('[notifications] daily tip schedule failed:', e);
+  }
+}
+
+const TIP_ID_KEY = 'aco.dailyTipNotificationId';
+
+export async function scheduleDailyTipNotification(title: string, body: string) {
+  if (Platform.OS === 'web') return;
+  const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
+  const previous = await AsyncStorage.getItem(TIP_ID_KEY);
+  if (previous) {
+    try {
+      await Notifications.cancelScheduledNotificationAsync(previous);
+    } catch {
+      // A full resync already clears every scheduled alert.
+    }
+  }
+  const id = await Notifications.scheduleNotificationAsync({
+    content: {
+      title: title || "Today's tip",
+      body,
+      sound: true,
+      data: { kind: 'daily-tip' },
+    },
+    trigger: dailyTrigger(9, 0),
+  });
+  await AsyncStorage.setItem(TIP_ID_KEY, id);
 }
 
 export async function syncGoalReminderSchedules(_goals?: Goal[]) {

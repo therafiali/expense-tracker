@@ -8,22 +8,25 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { X, AlertCircle, AlertTriangle, Info } from 'lucide-react-native';
+import { X, AlertCircle, AlertTriangle, Info, CheckCircle2 } from 'lucide-react-native';
 import { useTheme } from '@/lib/theme';
 import { TOAST_SHOW_EVENT, type ToastPayload, type ToastType } from '@/lib/toast';
 
 const AUTO_DISMISS_MS = 12_000;
+const UNDO_DISMISS_MS = 5_000;
 
 function iconForType(type: ToastType, color: string) {
   const size = 18;
   if (type === 'warning') return <AlertTriangle size={size} color={color} />;
   if (type === 'info') return <Info size={size} color={color} />;
+  if (type === 'success') return <CheckCircle2 size={size} color={color} />;
   return <AlertCircle size={size} color={color} />;
 }
 
 function accentForType(type: ToastType) {
   if (type === 'warning') return '#F59E0B';
   if (type === 'info') return '#3B82F6';
+  if (type === 'success') return '#22C55E';
   return '#EF4444';
 }
 
@@ -62,9 +65,10 @@ export function ToastHost() {
         Animated.timing(opacity, { toValue: 1, duration: 220, useNativeDriver: true }),
         Animated.timing(translateY, { toValue: 0, duration: 220, useNativeDriver: true }),
       ]).start();
+      const timeout = payload.onUndo ? UNDO_DISMISS_MS : AUTO_DISMISS_MS;
       dismissTimer.current = setTimeout(() => {
         hideToast();
-      }, AUTO_DISMISS_MS);
+      }, timeout);
     },
     [clearDismissTimer, hideToast, opacity, translateY],
   );
@@ -102,6 +106,21 @@ export function ToastHost() {
         <Text style={[styles.message, { color: colors.text }]} accessibilityRole="alert">
           {toast.message}
         </Text>
+        {toast.onUndo ? (
+          <Pressable
+            onPress={() => { toast.onUndo?.(); hideToast(); }}
+            hitSlop={8}
+            style={({ pressed }) => [
+              styles.undoBtn,
+              { borderColor: accent + '66' },
+              pressed && styles.undoBtnPressed,
+            ]}
+            accessibilityLabel="Undo"
+            accessibilityRole="button"
+          >
+            <Text style={[styles.undoBtnText, { color: accent }]}>Undo</Text>
+          </Pressable>
+        ) : null}
         <Pressable
           onPress={hideToast}
           hitSlop={10}
@@ -153,6 +172,20 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
     fontWeight: '500',
+  },
+  undoBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+    marginRight: 2,
+  },
+  undoBtnPressed: {
+    opacity: 0.65,
+  },
+  undoBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
   },
   closeBtn: {
     padding: 4,

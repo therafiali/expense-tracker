@@ -2,10 +2,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { parseISO } from 'date-fns';
 import { pushTransaction, patchTransaction, deleteTransactionRemote, syncProfile, requestSyncNow } from './sync';
 import { ensureValidTransactionId, isValidUuid } from './ids';
-import { Category, Transaction, UserProfile, MonthData, getMonthKey, CURRENCY_SYMBOLS, type PaidWith, type MonthReconciliation } from './types';
+import { Category, Transaction, UserProfile, MonthData, getMonthKey, CURRENCY_SYMBOLS, EXPENSE_TAGS, expenseTagLabel, normalizeExpenseTag, type PaidWith, type ExpenseTag, type MonthReconciliation } from './types';
 
-export { Category, Transaction, UserProfile, MonthData, getMonthKey };
-export type { PaidWith, MonthReconciliation };
+export { Category, Transaction, UserProfile, MonthData, getMonthKey, EXPENSE_TAGS, expenseTagLabel, normalizeExpenseTag };
+export type { PaidWith, ExpenseTag, MonthReconciliation };
 export { generateTransactionId, isValidUuid, ensureValidTransactionId } from './ids';
 
 export const resolvePaidWith = (tx: Pick<Transaction, 'type' | 'paidWith'>): PaidWith => {

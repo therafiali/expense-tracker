@@ -1,13 +1,14 @@
 import { Tabs } from 'expo-router';
 import React from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Platform } from 'react-native';
-import { Home, BarChart2, Plus, FileText, Target } from 'lucide-react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Platform, DeviceEventEmitter } from 'react-native';
+import { Home, BarChart2, Plus, FileText, Target, Printer } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter, usePathname } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useTheme } from '@/lib/theme';
 import { Fonts } from '@/constants/fonts';
 import { chartGradients } from '@/constants/designTokens';
+import { REPORT_PRINT_EVENT, useGoalsFabKind } from '@/lib/fab';
 import { useQuickActionRouting } from 'expo-quick-actions/router';
 
 function CustomTabBar() {
@@ -15,6 +16,7 @@ function CustomTabBar() {
   const router = useRouter();
   const pathname = usePathname();
   const { colors } = useTheme();
+  const goalsFabKind = useGoalsFabKind();
 
   const tabs = [
     { name: 'Home', icon: Home, route: '/(tabs)/' },
@@ -29,6 +31,39 @@ function CustomTabBar() {
     const segment = route.replace('/(tabs)/', '');
     return pathname === `/${segment}` || pathname === `/(tabs)/${segment}`;
   };
+
+  const onGoals = isActive('/(tabs)/goals');
+  const onReports = isActive('/(tabs)/reports');
+
+  const fabLabel = onReports
+    ? 'Print report'
+    : onGoals
+      ? goalsFabKind === 'reminders'
+        ? 'Add reminder'
+        : goalsFabKind === 'expenses'
+          ? 'Add expense prompt'
+          : 'Add goal'
+      : 'Add transaction';
+
+  const onFabPress = () => {
+    if (onReports) {
+      DeviceEventEmitter.emit(REPORT_PRINT_EVENT);
+      return;
+    }
+    if (onGoals) {
+      const path =
+        goalsFabKind === 'reminders'
+          ? '/add-reminder'
+          : goalsFabKind === 'expenses'
+            ? '/add-expense-prompt'
+            : '/add-goal';
+      router.push(path as any);
+      return;
+    }
+    router.push('/add-transaction');
+  };
+
+  const FabIcon = onReports ? Printer : Plus;
 
   const pillShadow =
     Platform.OS === 'ios'
@@ -97,10 +132,10 @@ function CustomTabBar() {
 
       <TouchableOpacity
         style={[styles.fabOuter, fabShadow]}
-        onPress={() => router.push('/add-transaction')}
+        onPress={onFabPress}
         activeOpacity={0.88}
         accessibilityRole="button"
-        accessibilityLabel="Add transaction"
+        accessibilityLabel={fabLabel}
       >
         <LinearGradient
           colors={[...chartGradients.fab]}
@@ -108,7 +143,7 @@ function CustomTabBar() {
           end={{ x: 0.85, y: 1 }}
           style={styles.fabGradient}
         >
-          <Plus size={28} color="#FFFFFF" strokeWidth={2.5} />
+          <FabIcon size={28} color="#FFFFFF" strokeWidth={2.5} />
         </LinearGradient>
       </TouchableOpacity>
     </View>

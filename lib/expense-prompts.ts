@@ -3,7 +3,7 @@ import { addDays, format } from 'date-fns';
 import { DeviceEventEmitter } from 'react-native';
 import { formatReminderTime, parseReminderTime } from './reminders';
 import { saveTransaction } from './storage';
-import type { ExpensePrompt } from './types';
+import { normalizeExpenseTag, type ExpensePrompt, type ExpenseTag } from './types';
 
 const STORAGE_KEY = 'expense_prompts_v1';
 
@@ -182,6 +182,15 @@ export async function archiveExpensePrompt(id: string): Promise<void> {
   await saveAll(updated);
 }
 
+export async function restoreExpensePrompt(id: string): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const prompts = await getExpensePrompts();
+  const updated = prompts.map((prompt) =>
+    prompt.id === id ? { ...prompt, isActive: true, updatedAt: nowIso } : prompt,
+  );
+  await saveAll(updated);
+}
+
 async function markHandled(id: string, now = new Date()): Promise<void> {
   const prompts = await getExpensePrompts();
   const updated = prompts.map((prompt) =>
@@ -202,7 +211,7 @@ export async function skipExpensePromptToday(id: string): Promise<void> {
 
 export async function saveExpenseFromPrompt(
   prompt: ExpensePrompt,
-  input: { note: string; amount: number },
+  input: { note: string; amount: number; tag?: ExpenseTag },
 ): Promise<void> {
   const now = new Date();
   const note = input.note.trim() || prompt.title.trim();
@@ -213,6 +222,7 @@ export async function saveExpenseFromPrompt(
     category: prompt.category,
     type: 'expense',
     paidWith: 'cash',
+    tag: normalizeExpenseTag(input.tag),
   });
   await markHandled(prompt.id, now);
 }

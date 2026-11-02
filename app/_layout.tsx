@@ -1,5 +1,7 @@
+import { DailyTipHost } from "@/components/daily-tip-host";
 import { ExpensePromptHost } from "@/components/expense-prompt-host";
 import { ToastHost } from "@/components/toast-host";
+import { refreshDailyTip } from "@/lib/dailyTip";
 import { requestPermissions, resyncNotificationSchedules, scheduleDailyReminder } from "@/lib/notifications";
 import { getUserProfile } from "@/lib/storage";
 import { createSessionFromUrl, isPasswordRecoveryUrl } from "@/lib/auth-link";
@@ -102,6 +104,7 @@ function RootLayoutContent() {
     const appStateSub = AppState.addEventListener("change", (state) => {
       if (state === "active") {
         requestSyncNow({ immediate: true });
+        void refreshDailyTip();
       }
     });
 
@@ -109,6 +112,7 @@ function RootLayoutContent() {
       void resyncNotificationSchedules().catch((e) => {
         console.warn("[sync] reschedule notifications failed:", e);
       });
+      void refreshDailyTip();
     });
 
     return () => {
@@ -246,10 +250,17 @@ function RootLayoutContent() {
             animation: "slide_from_bottom",
           }}
         />
+        <Stack.Screen
+          name="assistant"
+          options={{
+            animation: "slide_from_right",
+          }}
+        />
       </Stack>
       <StatusBar style={isDark ? "light" : "dark"} />
       <ToastHost />
       <ExpensePromptHost />
+      <DailyTipHost />
     </NavigationThemeProvider>
   );
 }

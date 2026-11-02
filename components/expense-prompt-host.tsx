@@ -7,7 +7,7 @@ import {
   saveExpenseFromPrompt,
   skipExpensePromptToday,
 } from '@/lib/expense-prompts';
-import { getCurrencySymbol } from '@/lib/storage';
+import { EXPENSE_TAGS, getCurrencySymbol, type ExpenseTag } from '@/lib/storage';
 import { TRANSACTIONS_SYNCED_EVENT } from '@/lib/sync';
 import { useTheme } from '@/lib/theme';
 import type { ExpensePrompt } from '@/lib/types';
@@ -57,13 +57,14 @@ function ExpensePromptPopup({
   onLater,
 }: {
   prompt: ExpensePrompt;
-  onSave: (note: string, amount: number) => Promise<void>;
+  onSave: (note: string, amount: number, tag?: ExpenseTag) => Promise<void>;
   onSkip: () => Promise<void>;
   onLater: () => void;
 }) {
   const { colors } = useTheme();
   const [note, setNote] = useState(prompt.title);
   const [amount, setAmount] = useState('');
+  const [expenseTag, setExpenseTag] = useState<ExpenseTag | undefined>(undefined);
   const [symbol, setSymbol] = useState('');
   const [saving, setSaving] = useState(false);
   const amountRef = useRef<TextInput>(null);
@@ -71,6 +72,7 @@ function ExpensePromptPopup({
   useEffect(() => {
     setNote(prompt.title);
     setAmount('');
+    setExpenseTag(undefined);
     setSaving(false);
     void getCurrencySymbol().then(setSymbol);
     const focusTimer = setTimeout(() => amountRef.current?.focus(), 250);
@@ -84,7 +86,7 @@ function ExpensePromptPopup({
     if (!canSave) return;
     setSaving(true);
     try {
-      await onSave(note.trim(), parsed);
+      await onSave(note.trim(), parsed, expenseTag);
     } finally {
       setSaving(false);
     }
@@ -146,6 +148,30 @@ function ExpensePromptPopup({
                 keyboardType="decimal-pad"
                 style={[styles.amountInput, { color: colors.text }]}
               />
+            </View>
+
+            <Text style={[styles.label, { color: colors.text }]}>Tag (optional)</Text>
+            <View style={styles.tagRow}>
+              {EXPENSE_TAGS.map((item) => {
+                const selected = expenseTag === item.id;
+                return (
+                  <TouchableOpacity
+                    key={item.id}
+                    onPress={() => setExpenseTag(selected ? undefined : item.id)}
+                    style={[
+                      styles.tagChip,
+                      {
+                        backgroundColor: selected ? colors.primaryMuted : colors.card2,
+                        borderColor: selected ? colors.heading : colors.border,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.tagChipText, { color: selected ? colors.heading : colors.muted }]}>
+                      {item.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
             </View>
 
             <TouchableOpacity
@@ -311,9 +337,9 @@ export function ExpensePromptHost() {
         await skipExpensePromptToday(prompt.id);
         closeAndRecheck(null);
       }}
-      onSave={async (note, amount) => {
+      onSave={async (note, amount, tag) => {
         try {
-          await saveExpenseFromPrompt(prompt, { note, amount });
+          await saveExpenseFromPrompt(prompt, { note, amount, tag });
           DeviceEventEmitter.emit(TRANSACTIONS_SYNCED_EVENT);
           await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
             () => {},
@@ -391,6 +417,21 @@ const styles = StyleSheet.create({
     fontSize: 28,
     fontWeight: '800',
     paddingVertical: 10,
+  },
+  tagRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  tagChip: {
+    flex: 1,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingVertical: 8,
+  },
+  tagChipText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   saveBtn: {
     marginTop: 16,

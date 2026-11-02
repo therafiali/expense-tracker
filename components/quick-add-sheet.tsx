@@ -24,7 +24,7 @@ import {
   Tag,
 } from 'lucide-react-native';
 import { useTheme } from '@/lib/theme';
-import { getCategories, saveTransaction } from '@/lib/storage';
+import { getCategories, saveTransaction, EXPENSE_TAGS, type ExpenseTag } from '@/lib/storage';
 import { chartGradients, radii } from '@/constants/designTokens';
 import { Fonts } from '@/constants/fonts';
 import { DayCalendarModal } from '@/components/day-calendar-modal';
@@ -74,6 +74,7 @@ export function QuickAddSheet({ visible, onClose }: QuickAddSheetProps) {
   const [type, setType] = useState<TxType>('expense');
   const [amount, setAmount] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  const [expenseTag, setExpenseTag] = useState<ExpenseTag | undefined>(undefined);
   const [categories, setCategories] = useState<any[]>([]);
   const [saving, setSaving] = useState(false);
   const [refuelDate, setRefuelDate] = useState('');
@@ -86,6 +87,7 @@ export function QuickAddSheet({ visible, onClose }: QuickAddSheetProps) {
       getCategories().then(setCategories);
       setAmount('');
       setSelectedCategory(null);
+      setExpenseTag(undefined);
       setType('expense');
       setRefuelDate('');
       setRefuelTouched(false);
@@ -142,6 +144,7 @@ export function QuickAddSheet({ visible, onClose }: QuickAddSheetProps) {
         category: type === 'expense' ? (selectedCategory as any) : undefined,
         type,
         paidWith: type === 'expense' ? 'cash' : undefined,
+        tag: type === 'expense' ? expenseTag : undefined,
       });
       if (type === 'expense' && isPetrolCategory(selectedCategory) && refuelDate) {
         try {
@@ -317,6 +320,43 @@ export function QuickAddSheet({ visible, onClose }: QuickAddSheetProps) {
               );
             })}
           </ScrollView>
+        )}
+
+        {type === 'expense' && (
+          <View style={styles.tagRow}>
+            {EXPENSE_TAGS.map((item) => {
+              const selected = expenseTag === item.id;
+              return (
+                <TouchableOpacity
+                  key={item.id}
+                  style={[
+                    styles.tagChip,
+                    {
+                      backgroundColor: selected ? colors.primaryMuted : colors.bg,
+                      borderColor: selected ? colors.heading : colors.border,
+                    },
+                  ]}
+                  onPress={() => {
+                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                    setExpenseTag(selected ? undefined : item.id);
+                  }}
+                  activeOpacity={0.75}
+                >
+                  <Text
+                    style={[
+                      styles.tagChipText,
+                      {
+                        fontFamily: selected ? Fonts.bold : Fonts.semibold,
+                        color: selected ? colors.heading : colors.subtext,
+                      },
+                    ]}
+                  >
+                    {item.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
         )}
 
         {type === 'expense' && isPetrolCategory(selectedCategory) ? (
@@ -495,6 +535,22 @@ const styles = StyleSheet.create({
   },
   catChipText: {
     fontSize: 13,
+  },
+  tagRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 12,
+  },
+  tagChip: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 8,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+  },
+  tagChipText: {
+    fontSize: 12,
   },
   fuelBlock: {
     marginTop: -4,
