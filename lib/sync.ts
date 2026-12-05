@@ -61,24 +61,44 @@ const REMINDERS_STORAGE_KEY = 'reminders_v1';
 let expenseTagColumn: boolean | null = null;
 /** True once the paid_with column is confirmed; only the legacy upsert path needs it. */
 let paidWithColumn: boolean | null = null;
-/** True once transactions_upsert_if_newer is confirmed; false after it is seen missing. */
-let txUpsertRpc: boolean | null = null;
 
-/** Edit time sent for legacy rows that predate updatedAt: never wins an update. */
+/** Edit time sent for rows without a known edit time: never wins an update. */
 const TX_EPOCH = '1970-01-01T00:00:00.000Z';
 
 const TX_UPSERT_RPC = 'transactions_upsert_if_newer';
+const GOALS_UPSERT_RPC = 'goals_upsert_if_newer';
+const GOAL_PROGRESS_UPSERT_RPC = 'goal_progress_upsert_if_newer';
+const REMINDERS_UPSERT_RPC = 'reminders_upsert_if_newer';
+
+/** RPC names confirmed missing; those calls fall back to a plain upsert. */
+const missingUpsertRpcs = new Set<string>();
 
 function missingNamedColumn(error: { message?: string; code?: string } | null | undefined, column: string) {
   if (!error) return false;
   return new RegExp(column, 'i').test(error.message ?? '');
 }
 
-/** True when the error means the conditional upsert migration is not deployed yet. */
-function missingTxUpsertRpc(error: { message?: string; code?: string } | null | undefined) {
+/** True when the error means the conditional upsert from the migration is not deployed yet. */
+function missingUpsertRpc(error: { message?: string; code?: string } | null | undefined, rpc: string) {
   if (!error) return false;
   if (error.code === 'PGRST202' || error.code === '42883') return true;
-  return new RegExp(TX_UPSERT_RPC, 'i').test(error.message ?? '');
+  return new RegExp(rpc, 'i').test(error.message ?? '');
+}
+
+/**
+ * Upload rows through the conditional upsert (a row is applied only when it is
+ * newer than the stored copy); falls back to a plain upsert until the migration
+ * that creates the function is deployed.
+ */
+async function upsertRowsIfNewer(rpc: string, table: string, rows: Record<string, unknown>[]) {
+  if (!missingUpsertRpcs.has(rpc)) {
+    const { error } = await supabase.rpc(rpc, { p_rows: rows });
+    if (!error) return { error: null };
+    if (!missingUpsertRpc(error, rpc)) return { error };
+    missingUpsertRpcs.add(rpc);
+  }
+  const { error } = await supabase.from(table).upsert(rows, { onConflict: 'id' });
+  return { error };
 }
 
 /** ms since epoch for a last-write-wins comparison; missing or invalid counts as oldest. */
@@ -168,15 +188,12 @@ async function upsertTransactionChunk(
   userId: string,
   rows: (Transaction & { id: string })[],
 ): Promise<{ error: { message?: string } | null }> {
-  if (txUpsertRpc !== false) {
+  if (!missingUpsertRpcs.has(TX_UPSERT_RPC)) {
     const payload = rows.map((t) => rowFromTransaction(userId, t));
     const { error } = await supabase.rpc(TX_UPSERT_RPC, { p_rows: payload });
-    if (!error) {
-      txUpsertRpc = true;
-      return { error: null };
-    }
-    if (!missingTxUpsertRpc(error)) return { error };
-    txUpsertRpc = false;
+    if (!error) return { error: null };
+    if (!missingUpsertRpc(error, TX_UPSERT_RPC)) return { error };
+    missingUpsertRpcs.add(TX_UPSERT_RPC);
   }
 
   // Legacy path: unconditional upsert, dropping optional columns the database does not have yet.
@@ -336,7 +353,7 @@ export const syncGoalsLocalToCloud = async (issues: SyncIssue[] = []) => {
   for (let i = 0; i < goalRows.length; i += UPSERT_CHUNK_SIZE) {
     const chunk = goalRows.slice(i, i + UPSERT_CHUNK_SIZE);
     if (chunk.length === 0) continue;
-    const { error } = await supabase.from('goals').upsert(chunk, { onConflict: 'id' });
+    const { error } = await upsertRowsIfNewer(GOALS_UPSERT_RPC, 'goals', chunk);
     if (error) collectSyncError(issues, 'Upload goals', error);
   }
 
@@ -346,7 +363,7 @@ export const syncGoalsLocalToCloud = async (issues: SyncIssue[] = []) => {
   for (let i = 0; i < progressRows.length; i += UPSERT_CHUNK_SIZE) {
     const chunk = progressRows.slice(i, i + UPSERT_CHUNK_SIZE);
     if (chunk.length === 0) continue;
-    const { error } = await supabase.from('goal_progress').upsert(chunk, { onConflict: 'id' });
+    const { error } = await upsertRowsIfNewer(GOAL_PROGRESS_UPSERT_RPC, 'goal_progress', chunk);
     if (error) collectSyncError(issues, 'Upload goal progress', error);
   }
 };
@@ -475,7 +492,7 @@ export const syncRemindersLocalToCloud = async (issues: SyncIssue[] = []) => {
   for (let i = 0; i < rows.length; i += UPSERT_CHUNK_SIZE) {
     const chunk = rows.slice(i, i + UPSERT_CHUNK_SIZE);
     if (chunk.length === 0) continue;
-    const { error } = await supabase.from('reminders').upsert(chunk, { onConflict: 'id' });
+    const { error } = await upsertRowsIfNewer(REMINDERS_UPSERT_RPC, 'reminders', chunk);
     if (error) collectSyncError(issues, 'Upload reminders', error);
   }
 };
@@ -556,7 +573,7 @@ export const pushGoal = async (goal: Goal) => {
   const session = await getSessionWithBriefRetry();
   if (!session) return;
   const row = rowFromGoal(session.user.id, goal);
-  const { error } = await supabase.from('goals').upsert(row, { onConflict: 'id' });
+  const { error } = await upsertRowsIfNewer(GOALS_UPSERT_RPC, 'goals', [row]);
   if (error) {
     console.error('Error pushing goal:', error);
     showToast(`Could not save goal to cloud: ${formatSupabaseError(error)}`, 'error');
@@ -567,7 +584,7 @@ export const pushGoalProgress = async (entry: GoalProgressEntry) => {
   const session = await getSessionWithBriefRetry();
   if (!session) return;
   const row = rowFromGoalProgress(session.user.id, entry);
-  const { error } = await supabase.from('goal_progress').upsert(row, { onConflict: 'id' });
+  const { error } = await upsertRowsIfNewer(GOAL_PROGRESS_UPSERT_RPC, 'goal_progress', [row]);
   if (error) {
     console.error('Error pushing goal progress:', error);
     showToast(`Could not save goal progress: ${formatSupabaseError(error)}`, 'error');
@@ -578,7 +595,7 @@ export const pushReminder = async (reminder: Reminder) => {
   const session = await getSessionWithBriefRetry();
   if (!session) return;
   const row = rowFromReminder(session.user.id, reminder);
-  const { error } = await supabase.from('reminders').upsert(row, { onConflict: 'id' });
+  const { error } = await upsertRowsIfNewer(REMINDERS_UPSERT_RPC, 'reminders', [row]);
   if (error) {
     console.error('Error pushing reminder:', error);
     showToast(`Could not save reminder to cloud: ${formatSupabaseError(error)}`, 'error');
