@@ -43,9 +43,12 @@ async function getSessionWithBriefRetry(): Promise<Session | null> {
 /**
  * Sync between AsyncStorage and Supabase.
  *
- * - Local writes stay authoritative until successfully upserted.
- * - pushTransaction / syncLocalToCloud use upsert on `id` (safe retries, edits).
- * - syncCloudToLocal merges server rows into each month: same id → server wins.
+ * - pushTransaction / syncLocalToCloud upload by `id`; the database applies a
+ *   row only when its updatedAt is newer than the stored copy (last-write-wins),
+ *   so re-uploading an untouched stale copy cannot overwrite an edit made on
+ *   the web.
+ * - syncCloudToLocal merges server rows into each month: same id → newest
+ *   updatedAt wins; legacy rows without one count as the oldest.
  *   Rows deleted only on the server are not removed locally (no tombstones).
  */
 
@@ -56,13 +59,36 @@ const REMINDERS_STORAGE_KEY = 'reminders_v1';
 
 /** True after a save confirms the expense tag column exists. False if that column is not there yet. */
 let expenseTagColumn: boolean | null = null;
+/** True once the paid_with column is confirmed; only the legacy upsert path needs it. */
+let paidWithColumn: boolean | null = null;
+/** True once transactions_upsert_if_newer is confirmed; false after it is seen missing. */
+let txUpsertRpc: boolean | null = null;
 
-function missingExpenseTagColumn(error: { message?: string; code?: string } | null | undefined) {
+/** Edit time sent for legacy rows that predate updatedAt: never wins an update. */
+const TX_EPOCH = '1970-01-01T00:00:00.000Z';
+
+const TX_UPSERT_RPC = 'transactions_upsert_if_newer';
+
+function missingNamedColumn(error: { message?: string; code?: string } | null | undefined, column: string) {
   if (!error) return false;
-  return /expense_tag/i.test(error.message ?? '');
+  return new RegExp(column, 'i').test(error.message ?? '');
 }
 
-/** Merge cloud month into local: keyed txs use cloud copy when present; id-less local txs kept. */
+/** True when the error means the conditional upsert migration is not deployed yet. */
+function missingTxUpsertRpc(error: { message?: string; code?: string } | null | undefined) {
+  if (!error) return false;
+  if (error.code === 'PGRST202' || error.code === '42883') return true;
+  return new RegExp(TX_UPSERT_RPC, 'i').test(error.message ?? '');
+}
+
+/** ms since epoch for a last-write-wins comparison; missing or invalid counts as oldest. */
+function updatedAtMs(value?: string): number {
+  if (!value) return 0;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/** Merge cloud month into local: same id → newest updatedAt wins; id-less local txs kept. */
 function mergeMonthData(local: MonthData, cloud: MonthData, tagFromCloud: boolean): MonthData {
   const map = new Map<string, Transaction>();
   const noId: Transaction[] = [];
@@ -75,11 +101,21 @@ function mergeMonthData(local: MonthData, cloud: MonthData, tagFromCloud: boolea
   for (const t of [...cloud.income, ...cloud.expenses]) {
     if (!t.id) continue;
     const localTx = map.get(t.id);
-    map.set(t.id, {
-      ...t,
-      paidWith: t.paidWith ?? localTx?.paidWith,
-      tag: tagFromCloud ? t.tag : (t.tag ?? localTx?.tag),
-    });
+    if (localTx && updatedAtMs(localTx.updatedAt) > updatedAtMs(t.updatedAt)) {
+      // This device edited the row last: keep it, filling fields the cloud copy predates.
+      map.set(t.id, {
+        ...localTx,
+        paidWith: localTx.paidWith ?? t.paidWith,
+        tag: tagFromCloud ? localTx.tag : (localTx.tag ?? t.tag),
+      });
+    } else {
+      // Cloud copy is newer (or equal): server wins, keep local paidWith/tag when absent.
+      map.set(t.id, {
+        ...t,
+        paidWith: t.paidWith ?? localTx?.paidWith,
+        tag: tagFromCloud ? t.tag : (t.tag ?? localTx?.tag),
+      });
+    }
   }
 
   const income = [...noId.filter((t) => t.type === 'income')];
@@ -98,35 +134,74 @@ function mergeMonthData(local: MonthData, cloud: MonthData, tagFromCloud: boolea
   return { income, expenses };
 }
 
-function rowFromTransaction(userId: string, t: Transaction & { id: string }, includeTag: boolean) {
+function rowFromTransaction(
+  userId: string,
+  t: Transaction & { id: string },
+  include: { paidWith?: boolean; tag?: boolean } = {},
+) {
+  const expense = t.type === 'expense';
   return {
     id: t.id,
     user_id: userId,
     amount: t.amount,
     type: t.type,
-    category: t.category,
-    note: t.note,
+    category: t.category ?? null,
+    note: t.note ?? null,
     date: t.date,
-    updated_at: new Date().toISOString(),
-    ...(includeTag
-      ? { expense_tag: t.type === 'expense' ? (normalizeExpenseTag(t.tag) ?? null) : null }
+    // The edit time drives last-write-wins; legacy rows without one never win an update.
+    updated_at: t.updatedAt ?? TX_EPOCH,
+    ...(include.paidWith !== false
+      ? { paid_with: expense ? (t.paidWith === 'online' ? 'online' : 'cash') : null }
+      : {}),
+    ...(include.tag !== false
+      ? { expense_tag: expense ? (normalizeExpenseTag(t.tag) ?? null) : null }
       : {}),
   };
 }
 
-async function upsertTransactionChunk(userId: string, rows: (Transaction & { id: string })[]) {
-  const withoutTag = rows.map((t) => rowFromTransaction(userId, t, false));
-  if (expenseTagColumn === false) {
-    return supabase.from('transactions').upsert(withoutTag, { onConflict: 'id' });
+/**
+ * Upload a chunk. Prefers the conditional upsert from the migration (applies a
+ * row only when it is newer than the stored copy); falls back to the old
+ * unconditional upsert until that migration is deployed.
+ */
+async function upsertTransactionChunk(
+  userId: string,
+  rows: (Transaction & { id: string })[],
+): Promise<{ error: { message?: string } | null }> {
+  if (txUpsertRpc !== false) {
+    const payload = rows.map((t) => rowFromTransaction(userId, t));
+    const { error } = await supabase.rpc(TX_UPSERT_RPC, { p_rows: payload });
+    if (!error) {
+      txUpsertRpc = true;
+      return { error: null };
+    }
+    if (!missingTxUpsertRpc(error)) return { error };
+    txUpsertRpc = false;
   }
-  const withTag = rows.map((t) => rowFromTransaction(userId, t, true));
-  const first = await supabase.from('transactions').upsert(withTag, { onConflict: 'id' });
-  if (first.error && missingExpenseTagColumn(first.error)) {
-    expenseTagColumn = false;
-    return supabase.from('transactions').upsert(withoutTag, { onConflict: 'id' });
+
+  // Legacy path: unconditional upsert, dropping optional columns the database does not have yet.
+  let paidWith = paidWithColumn !== false;
+  let tag = expenseTagColumn !== false;
+  for (;;) {
+    const payload = rows.map((t) => rowFromTransaction(userId, t, { paidWith, tag }));
+    const { error } = await supabase.from('transactions').upsert(payload, { onConflict: 'id' });
+    if (!error) {
+      paidWithColumn = paidWith;
+      expenseTagColumn = tag;
+      return { error: null };
+    }
+    if (paidWith && missingNamedColumn(error, 'paid_with')) {
+      paidWith = false;
+      paidWithColumn = false;
+      continue;
+    }
+    if (tag && missingNamedColumn(error, 'expense_tag')) {
+      tag = false;
+      expenseTagColumn = false;
+      continue;
+    }
+    return { error };
   }
-  if (!first.error) expenseTagColumn = true;
-  return first;
 }
 
 function rowFromGoal(userId: string, goal: Goal) {
@@ -311,6 +386,7 @@ export const syncCloudToLocal = async (issues: SyncIssue[] = []) => {
       id: String(t.id),
       amount: typeof t.amount === 'number' ? t.amount : Number(t.amount),
       date: String(t.date),
+      updatedAt: t.updated_at != null ? String(t.updated_at) : undefined,
       note: t.note != null ? String(t.note) : undefined,
       category: t.category != null ? String(t.category) : undefined,
       type: t.type as Transaction['type'],

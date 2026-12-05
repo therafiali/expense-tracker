@@ -149,7 +149,8 @@ export const saveRecentNote = async (note: string, amount: number, category?: st
 export const saveTransaction = async (date: Date, transaction: Transaction) => {
   const key = getMonthKey(date);
   const data = await getMonthData(date);
-  const tx: Transaction = ensureValidTransactionId(transaction);
+  // Stamp the edit time: sync applies a row only when it is newer than the stored copy.
+  const tx: Transaction = { ...ensureValidTransactionId(transaction), updatedAt: new Date().toISOString() };
 
   if (tx.type === 'income') {
     data.income.unshift(tx);
@@ -176,7 +177,7 @@ export const updateTransaction = async (previous: Transaction, next: Transaction
   const withoutPrev = removeTransaction(await getMonthData(oldMonth), previous);
   await AsyncStorage.setItem(oldKey, JSON.stringify(withoutPrev));
 
-  const nextTx = ensureValidTransactionId(next);
+  const nextTx: Transaction = { ...ensureValidTransactionId(next), updatedAt: new Date().toISOString() };
 
   if (oldKey === newKey) {
     const merged =

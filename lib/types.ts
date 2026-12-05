@@ -34,6 +34,11 @@ export interface Transaction {
   paidWith?: PaidWith;
   /** Only used for expenses. Leave unset when the expense has no tag. */
   tag?: ExpenseTag;
+  /**
+   * When this copy of the row was edited (ISO string). Sync keeps the newest
+   * copy per id; legacy rows without it count as the oldest.
+   */
+  updatedAt?: string;
 }
 
 export interface UserProfile {
