@@ -78,6 +78,11 @@ function missingNamedColumn(error: { message?: string; code?: string } | null | 
   return new RegExp(column, 'i').test(error.message ?? '');
 }
 
+/** True when the error says the database lacks an optional transactions column. */
+function missingOptionalTxColumn(error: { message?: string; code?: string } | null | undefined) {
+  return missingNamedColumn(error, 'paid_with') || missingNamedColumn(error, 'expense_tag');
+}
+
 /** True when the error means the conditional upsert from the migration is not deployed yet. */
 function missingUpsertRpc(error: { message?: string; code?: string } | null | undefined, rpc: string) {
   if (!error) return false;
@@ -192,7 +197,12 @@ async function upsertTransactionChunk(
     const payload = rows.map((t) => rowFromTransaction(userId, t));
     const { error } = await supabase.rpc(TX_UPSERT_RPC, { p_rows: payload });
     if (!error) return { error: null };
-    if (!missingUpsertRpc(error, TX_UPSERT_RPC)) return { error };
+    // The function's SQL names paid_with and expense_tag, so a database missing
+    // either can never run it whatever the payload carries: drop it and let the
+    // legacy path below omit the column the row does not carry.
+    if (!missingUpsertRpc(error, TX_UPSERT_RPC) && !missingOptionalTxColumn(error)) {
+      return { error };
+    }
     missingUpsertRpcs.add(TX_UPSERT_RPC);
   }
 
