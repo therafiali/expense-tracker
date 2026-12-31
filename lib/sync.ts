@@ -244,6 +244,7 @@ function rowFromGoal(userId: string, goal: Goal) {
     reminders_per_period: goal.remindersPerPeriod,
     reminder_time: goal.reminderTime,
     reminder_slots: goal.reminderSlots ?? [],
+    repeat_until_done: goal.repeatUntilDone ?? false,
     period_anchor: goal.periodAnchor,
     is_active: goal.isActive,
     created_at: goal.createdAt,
@@ -276,6 +277,7 @@ function rowFromReminder(userId: string, reminder: Reminder) {
     interval_start_at: reminder.intervalStartAt ?? null,
     last_completed_at: reminder.lastCompletedAt ?? null,
     fire_dates: reminder.fireDates ?? null,
+    repeat_until_done: reminder.repeatUntilDone ?? false,
     enabled: reminder.enabled,
     is_active: reminder.isActive,
     created_at: reminder.createdAt,
@@ -299,6 +301,7 @@ function reminderFromRow(row: Record<string, unknown>): Reminder {
     intervalStartAt: row.interval_start_at != null ? String(row.interval_start_at) : undefined,
     lastCompletedAt: row.last_completed_at != null ? String(row.last_completed_at) : undefined,
     fireDates: Array.isArray(row.fire_dates) ? (row.fire_dates as string[]) : undefined,
+    repeatUntilDone: Boolean(row.repeat_until_done),
     enabled: Boolean(row.enabled),
     isActive: Boolean(row.is_active),
     createdAt: String(row.created_at ?? new Date().toISOString()),
@@ -464,6 +467,7 @@ export const syncGoalsCloudToLocal = async (issues: SyncIssue[] = []) => {
       reminderSlots: Array.isArray(row.reminder_slots)
         ? (row.reminder_slots as Goal['reminderSlots'])
         : [],
+      repeatUntilDone: Boolean(row.repeat_until_done),
       periodAnchor: String(row.period_anchor ?? new Date().toISOString()),
       createdAt: String(row.created_at ?? new Date().toISOString()),
       updatedAt: String(row.updated_at ?? new Date().toISOString()),

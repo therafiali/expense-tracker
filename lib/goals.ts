@@ -101,6 +101,7 @@ export interface UpsertGoalInput {
   reminderEnabled: boolean;
   reminderTime: string;
   reminderSlots?: GoalReminderSlot[];
+  repeatUntilDone?: boolean;
   isActive?: boolean;
 }
 
@@ -119,6 +120,7 @@ export async function upsertGoal(input: UpsertGoalInput): Promise<Goal> {
         targetCount: Math.max(1, Math.floor(input.targetCount)),
         remindersPerPeriod: Math.max(1, Math.floor(input.remindersPerPeriod)),
         reminderSlots: input.reminderSlots?.filter((slot) => slot.time.trim().length > 0) ?? [],
+        repeatUntilDone: input.repeatUntilDone ?? existing.repeatUntilDone ?? false,
         updatedAt: nowIso,
         isActive: input.isActive ?? true,
       };
@@ -141,6 +143,7 @@ export async function upsertGoal(input: UpsertGoalInput): Promise<Goal> {
     remindersPerPeriod: Math.max(1, Math.floor(input.remindersPerPeriod)),
     reminderTime: input.reminderTime,
     reminderSlots: input.reminderSlots?.filter((slot) => slot.time.trim().length > 0) ?? [],
+    repeatUntilDone: input.repeatUntilDone ?? false,
     periodAnchor: nowIso,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -170,6 +173,15 @@ export async function adjustGoalProgress(goalId: string, delta: number): Promise
   goals[idx] = updated;
   await saveGoals(goals);
   pushGoal(updated).catch((err) => console.error('Goal sync failed:', err));
+
+  if (updated.repeatUntilDone && updated.completedCount >= updated.targetCount) {
+    try {
+      const { cancelNagNotifications } = await import('./notifications');
+      await cancelNagNotifications('goal', updated.id);
+    } catch (e) {
+      console.warn('[goals] nag cancel failed:', e);
+    }
+  }
 
   if (delta !== 0) {
     const progressEntries = await getGoalProgress();
@@ -213,6 +225,12 @@ export async function archiveGoal(goalId: string): Promise<void> {
   const archived = updated.find((goal) => goal.id === goalId);
   if (archived) {
     pushGoal(archived).catch((err) => console.error('Goal archive sync failed:', err));
+    try {
+      const { cancelNagNotifications } = await import('./notifications');
+      await cancelNagNotifications('goal', goalId);
+    } catch (e) {
+      console.warn('[goals] nag cancel failed:', e);
+    }
   }
   requestSyncNow();
 }
@@ -249,18 +267,118 @@ export async function replaceGoalProgressFromCloud(entries: GoalProgressEntry[])
   await saveGoalProgress(entries);
 }
 
-export async function getGoalProgressSummary(goalId: string): Promise<{
-  totalDone: number;
-  thisMonthDone: number;
-}> {
-  const entries = await getGoalProgress();
+function daysBetween(start: Date, end: Date): string[] {
+  const keys: string[] = [];
+  const cursor = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+  const last = new Date(end.getFullYear(), end.getMonth(), end.getDate());
+  while (cursor.getTime() <= last.getTime()) {
+    keys.push(getDateKey(cursor));
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return keys;
+}
+
+export interface GoalDailyLogEntry {
+  dateKey: string;
+  done: number;
+  target: number;
+  missed: number;
+  isToday: boolean;
+}
+
+/**
+ * Day-by-day log for the "explore" view: one row per calendar day from the
+ * goal's creation (or `days` ago, whichever is later) through today, newest
+ * first, with done/missed against the goal's target.
+ */
+export async function getGoalDailyLog(goalId: string, days = 90): Promise<GoalDailyLogEntry[]> {
+  const goal = await getGoalById(goalId);
+  const target = Math.max(1, goal?.targetCount ?? 1);
+  const entries = (await getGoalProgress()).filter((entry) => entry.goalId === goalId);
+  const byDate = new Map(entries.map((entry) => [entry.dateKey, entry.count]));
+
   const now = new Date();
-  const monthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-`;
-  const scoped = entries.filter((entry) => entry.goalId === goalId);
+  const todayKey = getDateKey(now);
+  const createdAt = goal ? new Date(goal.createdAt) : now;
+  const earliestWanted = new Date(now);
+  earliestWanted.setDate(earliestWanted.getDate() - (days - 1));
+  const start = createdAt > earliestWanted ? createdAt : earliestWanted;
+
+  const keys = daysBetween(start, now);
+  return keys
+    .map((dateKey) => {
+      const done = byDate.get(dateKey) ?? 0;
+      return {
+        dateKey,
+        done,
+        target,
+        missed: dateKey === todayKey ? 0 : Math.max(0, target - done),
+        isToday: dateKey === todayKey,
+      };
+    })
+    .reverse();
+}
+
+export interface GoalProgressSummary {
+  /** Done so far today, against the goal's per-day target. */
+  todayDone: number;
+  todayTarget: number;
+  /** Closed days this month plus today's running count. */
+  thisMonthDone: number;
+  /** Shortfall on days this month that have already ended. */
+  thisMonthMissed: number;
+  thisYearDone: number;
+  thisYearMissed: number;
+  /** Lifetime done count since the goal was created. */
+  totalDone: number;
+}
+
+/**
+ * Rolls up a goal's daily progress entries into day/month/year totals of how
+ * many times it was done vs. missed (missed = target - done on days that have
+ * already ended). Works for any period: progress is always recorded per
+ * calendar day, so a weekly/monthly goal still gets a meaningful day tally.
+ */
+export async function getGoalProgressSummary(goalId: string): Promise<GoalProgressSummary> {
+  const goal = await getGoalById(goalId);
+  const target = Math.max(1, goal?.targetCount ?? 1);
+  const entries = (await getGoalProgress()).filter((entry) => entry.goalId === goalId);
+  const byDate = new Map(entries.map((entry) => [entry.dateKey, entry.count]));
+  const now = new Date();
+  const todayKey = getDateKey(now);
+  const createdAt = goal ? new Date(goal.createdAt) : now;
+
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+  const yearStart = new Date(now.getFullYear(), 0, 1);
+  const clampedMonthStart = createdAt > monthStart ? createdAt : monthStart;
+  const clampedYearStart = createdAt > yearStart ? createdAt : yearStart;
+
+  const tally = (start: Date, end: Date) => {
+    let done = 0;
+    let missed = 0;
+    if (end.getTime() < start.getTime()) return { done, missed };
+    for (const key of daysBetween(start, end)) {
+      const count = byDate.get(key) ?? 0;
+      done += count;
+      missed += Math.max(0, target - count);
+    }
+    return { done, missed };
+  };
+
+  const monthClosed = tally(clampedMonthStart, yesterday);
+  const yearClosed = tally(clampedYearStart, yesterday);
+  const todayDone = byDate.get(todayKey) ?? 0;
+
   return {
-    totalDone: scoped.reduce((sum, entry) => sum + entry.count, 0),
-    thisMonthDone: scoped
-      .filter((entry) => entry.dateKey.startsWith(monthPrefix))
-      .reduce((sum, entry) => sum + entry.count, 0),
+    todayDone,
+    todayTarget: target,
+    thisMonthDone: monthClosed.done + todayDone,
+    thisMonthMissed: monthClosed.missed,
+    thisYearDone: yearClosed.done + todayDone,
+    thisYearMissed: yearClosed.missed,
+    totalDone: entries.reduce((sum, entry) => sum + entry.count, 0),
   };
 }

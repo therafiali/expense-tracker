@@ -3,6 +3,7 @@ import {
   requestPermissions,
   resyncNotificationSchedules,
 } from "@/lib/notifications";
+import { formatReminderTime, parseReminderTime } from "@/lib/reminders";
 import { useTheme } from "@/lib/theme";
 import { GoalPeriod, GoalReminderSlot } from "@/lib/types";
 import { useLocalSearchParams, useRouter } from "expo-router";
@@ -43,6 +44,35 @@ function createSlot(label = "", time = ""): GoalReminderSlot {
   };
 }
 
+function padTime(hour: number, minute: number): string {
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+function bumpHour(time: string, delta: number): string {
+  const { hour, minute } = parseReminderTime(time);
+  return padTime((hour + delta + 24) % 24, minute);
+}
+
+function bumpMinute(time: string, delta: number): string {
+  const { hour, minute } = parseReminderTime(time);
+  return padTime(hour, (minute + delta + 60) % 60);
+}
+
+function hour12Of(time: string): number {
+  const { hour } = parseReminderTime(time);
+  const h = hour % 12;
+  return h === 0 ? 12 : h;
+}
+
+function periodOf(time: string): "AM" | "PM" {
+  return parseReminderTime(time).hour >= 12 ? "PM" : "AM";
+}
+
+function toggleAmPm(time: string): string {
+  const { hour, minute } = parseReminderTime(time);
+  return padTime((hour + 12) % 24, minute);
+}
+
 export default function AddGoalScreen() {
   const { colors } = useTheme();
   const router = useRouter();
@@ -57,6 +87,7 @@ export default function AddGoalScreen() {
   const [targetCount, setTargetCount] = useState("1");
   const [period, setPeriod] = useState<GoalPeriod>("daily");
   const [reminderEnabled, setReminderEnabled] = useState(true);
+  const [repeatUntilDone, setRepeatUntilDone] = useState(false);
   const [useCustomTimes, setUseCustomTimes] = useState(false);
   const [remindersPerPeriod, setRemindersPerPeriod] = useState("1");
   const [reminderTime, setReminderTime] = useState("09:00");
@@ -74,6 +105,7 @@ export default function AddGoalScreen() {
       setTargetCount(String(goal.targetCount));
       setPeriod(goal.period);
       setReminderEnabled(goal.reminderEnabled);
+      setRepeatUntilDone(goal.repeatUntilDone ?? false);
       setRemindersPerPeriod(String(goal.remindersPerPeriod));
       setReminderTime(goal.reminderTime);
       if (goal.reminderSlots && goal.reminderSlots.length > 0) {
@@ -122,6 +154,7 @@ export default function AddGoalScreen() {
       remindersPerPeriod: Number(remindersPerPeriod) || 1,
       reminderTime,
       reminderSlots: useCustomTimes ? reminderSlots : [],
+      repeatUntilDone,
     });
 
     const hasPermission = await requestPermissions();
@@ -254,6 +287,24 @@ export default function AddGoalScreen() {
               />
             </View>
 
+            <View style={styles.switchRow}>
+              <Text
+                style={[styles.label, { color: colors.text, marginBottom: 0 }]}
+              >
+                Keep reminding until done
+              </Text>
+              <Switch
+                value={repeatUntilDone}
+                onValueChange={setRepeatUntilDone}
+              />
+            </View>
+            {repeatUntilDone ? (
+              <Text style={[styles.helperText, { color: colors.muted }]}>
+                Repeats every 45 min until you log it or turn this off. Setting this on
+                web turns it on here too.
+              </Text>
+            ) : null}
+
             {period === "daily" ? (
               <View style={styles.switchRow}>
                 <Text
@@ -302,6 +353,7 @@ export default function AddGoalScreen() {
                 </View>
                 {reminderSlots.map((slot, index) => (
                   <View key={slot.id} style={styles.customSlotRow}>
+                    <View style={styles.slotLabelWrap}>
                     <TextInput
                       value={slot.label || ""}
                       onChangeText={(label) => setSlotLabel(slot.id, label)}
@@ -317,21 +369,29 @@ export default function AddGoalScreen() {
                         },
                       ]}
                     />
-                    <TextInput
-                      value={slot.time}
-                      onChangeText={(time) => setSlotTime(slot.id, time)}
-                      placeholder="HH:mm"
-                      placeholderTextColor={colors.placeholder}
-                      style={[
-                        styles.input,
-                        styles.slotTimeInput,
-                        {
-                          backgroundColor: colors.card2,
-                          color: colors.text,
-                          borderColor: colors.border,
-                        },
-                      ]}
-                    />
+                    </View>
+                    <View style={styles.slotTimeWrap}>
+                      <TextInput
+                        value={slot.time}
+                        onChangeText={(time) => setSlotTime(slot.id, time)}
+                        placeholder="HH:mm"
+                        placeholderTextColor={colors.placeholder}
+                        style={[
+                          styles.input,
+                          styles.slotTimeInput,
+                          {
+                            backgroundColor: colors.card2,
+                            color: colors.text,
+                            borderColor: colors.border,
+                          },
+                        ]}
+                      />
+                      {/\d{1,2}:\d{2}/.test(slot.time) ? (
+                        <Text style={[styles.slotTimeCaption, { color: colors.muted }]}>
+                          {formatReminderTime(slot.time)}
+                        </Text>
+                      ) : null}
+                    </View>
                     <TouchableOpacity
                       onPress={() => removeSlot(slot.id)}
                       style={[
@@ -385,22 +445,81 @@ export default function AddGoalScreen() {
                 />
 
                 <Text style={[styles.label, { color: colors.text }]}>
-                  Reminder Time (HH:mm)
+                  Reminder Time
                 </Text>
-                <TextInput
-                  value={reminderTime}
-                  onChangeText={setReminderTime}
-                  placeholder="09:00"
-                  placeholderTextColor={colors.placeholder}
-                  style={[
-                    styles.input,
-                    {
-                      backgroundColor: colors.card2,
-                      color: colors.text,
-                      borderColor: colors.border,
-                    },
-                  ]}
-                />
+                <View style={styles.timeRow}>
+                  <View style={styles.timeCol}>
+                    <Text style={[styles.timeColLabel, { color: colors.muted }]}>
+                      Hour
+                    </Text>
+                    <View style={styles.timeStepRow}>
+                      <TouchableOpacity
+                        onPress={() => setReminderTime(bumpHour(reminderTime, -1))}
+                        style={[
+                          styles.stepBtn,
+                          { backgroundColor: colors.card2, borderColor: colors.border },
+                        ]}
+                      >
+                        <Text style={[styles.stepBtnText, { color: colors.text }]}>-</Text>
+                      </TouchableOpacity>
+                      <Text style={[styles.timeValue, { color: colors.text }]}>
+                        {hour12Of(reminderTime)}
+                      </Text>
+                      <TouchableOpacity
+                        onPress={() => setReminderTime(bumpHour(reminderTime, 1))}
+                        style={[
+                          styles.stepBtn,
+                          { backgroundColor: colors.card2, borderColor: colors.border },
+                        ]}
+                      >
+                        <Text style={[styles.stepBtnText, { color: colors.text }]}>+</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                  <Text style={[styles.timeColon, { color: colors.text }]}>:</Text>
+                  <View style={styles.timeCol}>
+                    <Text style={[styles.timeColLabel, { color: colors.muted }]}>
+                      Minute
+                    </Text>
+                    <View style={styles.timeStepRow}>
+                      <TouchableOpacity
+                        onPress={() => setReminderTime(bumpMinute(reminderTime, -5))}
+                        style={[
+                          styles.stepBtn,
+                          { backgroundColor: colors.card2, borderColor: colors.border },
+                        ]}
+                      >
+                        <Text style={[styles.stepBtnText, { color: colors.text }]}>-</Text>
+                      </TouchableOpacity>
+                      <Text style={[styles.timeValue, { color: colors.text }]}>
+                        {String(parseReminderTime(reminderTime).minute).padStart(2, "0")}
+                      </Text>
+                      <TouchableOpacity
+                        onPress={() => setReminderTime(bumpMinute(reminderTime, 5))}
+                        style={[
+                          styles.stepBtn,
+                          { backgroundColor: colors.card2, borderColor: colors.border },
+                        ]}
+                      >
+                        <Text style={[styles.stepBtnText, { color: colors.text }]}>+</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                  <TouchableOpacity
+                    onPress={() => setReminderTime(toggleAmPm(reminderTime))}
+                    style={[
+                      styles.ampmBtn,
+                      { backgroundColor: colors.primaryMuted, borderColor: colors.heading },
+                    ]}
+                  >
+                    <Text style={[styles.ampmBtnText, { color: colors.heading }]}>
+                      {periodOf(reminderTime)}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+                <Text style={[styles.helperText, { color: colors.muted }]}>
+                  {formatReminderTime(reminderTime)}
+                </Text>
               </>
             )}
           </View>
@@ -437,6 +556,29 @@ export default function AddGoalScreen() {
 }
 
 const styles = StyleSheet.create({
+  timeRow: { flexDirection: "row", alignItems: "flex-end", gap: 10 },
+  timeCol: { alignItems: "center" },
+  timeColLabel: { fontSize: 11, marginBottom: 4 },
+  timeStepRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  stepBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  stepBtnText: { fontSize: 16, fontWeight: "700" },
+  timeValue: { fontSize: 20, fontWeight: "800", minWidth: 28, textAlign: "center" },
+  timeColon: { fontSize: 20, fontWeight: "800", marginBottom: 6 },
+  ampmBtn: {
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 1,
+  },
+  ampmBtnText: { fontSize: 14, fontWeight: "800" },
   container: { flex: 1 },
   content: { padding: 16, paddingBottom: 40 },
   title: { fontSize: 24, fontWeight: "800" },
@@ -478,9 +620,12 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   namazPresetText: { fontSize: 12, fontWeight: "700" },
-  customSlotRow: { flexDirection: "row", gap: 8, alignItems: "center" },
+  customSlotRow: { flexDirection: "row", gap: 8, alignItems: "flex-start" },
+  slotLabelWrap: { flex: 1 },
+  slotTimeWrap: { width: 92 },
   slotLabelInput: { flex: 1 },
   slotTimeInput: { width: 92 },
+  slotTimeCaption: { fontSize: 10, marginTop: 3, textAlign: "center" },
   removeSlotBtn: {
     width: 38,
     height: 38,

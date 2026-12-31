@@ -73,6 +73,8 @@ export interface Goal {
   remindersPerPeriod: number;
   reminderTime: string; // HH:mm
   reminderSlots?: GoalReminderSlot[];
+  /** Keep re-notifying (snooze-style) until the period's target is reached or this is turned off. */
+  repeatUntilDone?: boolean;
   periodAnchor: string; // ISO string used to detect period rollover
   createdAt: string;
   updatedAt: string;
@@ -129,6 +131,8 @@ export interface Reminder {
   lastCompletedAt?: string;
   /** ISO date strings for multi-date reminders */
   fireDates?: string[];
+  /** Keep re-notifying (snooze-style) until marked done/dismissed or this is turned off. */
+  repeatUntilDone?: boolean;
   enabled: boolean;
   isActive: boolean;
   createdAt: string;

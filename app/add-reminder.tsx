@@ -114,6 +114,7 @@ export default function AddReminderScreen() {
   const [fireDates, setFireDates] = useState<Date[]>([]);
   const [editingDateIndex, setEditingDateIndex] = useState<number | null>(null);
   const [enabled, setEnabled] = useState(true);
+  const [repeatUntilDone, setRepeatUntilDone] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [calendarMonth, setCalendarMonth] = useState(() =>
@@ -133,6 +134,7 @@ export default function AddReminderScreen() {
       setKind(reminder.kind);
       setTime(reminder.time);
       setEnabled(reminder.enabled);
+      setRepeatUntilDone(reminder.repeatUntilDone ?? false);
       setEditingDateIndex(null);
       if (reminder.kind === "once" && reminder.fireAt) {
         const parsed = localCalendarDate(reminder.fireAt);
@@ -191,6 +193,7 @@ export default function AddReminderScreen() {
           ? fireDates.map((d) => applyTime(d, time).toISOString())
           : undefined,
       enabled,
+      repeatUntilDone,
     });
 
     const hasPermission = await requestPermissions();
@@ -636,6 +639,21 @@ export default function AddReminderScreen() {
               </Text>
               <Switch value={enabled} onValueChange={setEnabled} />
             </View>
+
+            <View style={styles.switchRow}>
+              <Text
+                style={[styles.label, { color: colors.text, marginBottom: 0 }]}
+              >
+                Keep reminding until done
+              </Text>
+              <Switch value={repeatUntilDone} onValueChange={setRepeatUntilDone} />
+            </View>
+            {repeatUntilDone ? (
+              <Text style={[styles.helperText, { color: colors.muted }]}>
+                Repeats every 45 min once it's overdue, until you mark it done or turn
+                this off. Setting this on web turns it on here too.
+              </Text>
+            ) : null}
           </View>
 
           <TouchableOpacity

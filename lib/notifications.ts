@@ -6,6 +6,7 @@ import { getActiveExpensePrompts } from './expense-prompts';
 import {
   getActiveReminders,
   getReminderScheduleDates,
+  isReminderOverdue,
   ordinalDay,
   parseReminderTime,
 } from './reminders';
@@ -92,6 +93,12 @@ function makeTitle(goal: Goal) {
   return `${icon} ${goal.title}`;
 }
 
+const PERIOD_WORD: Record<Goal['period'], string> = {
+  daily: 'today',
+  weekly: 'this week',
+  monthly: 'this month',
+};
+
 function makeBody(goal: Goal) {
   if (goal.period === 'daily') return `Goal: ${goal.targetCount} times today`;
   if (goal.period === 'weekly') return `Goal: ${goal.targetCount} times this week`;
@@ -139,6 +146,56 @@ function monthlyTrigger(
     repeats: true,
     ...androidChannel(),
   } as Notifications.NotificationTriggerInput;
+}
+
+const NAG_INTERVAL_SECONDS = 45 * 60;
+
+function nagTrigger(): Notifications.NotificationTriggerInput {
+  return {
+    type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
+    seconds: NAG_INTERVAL_SECONDS,
+    repeats: true,
+    ...androidChannel(),
+  } as Notifications.NotificationTriggerInput;
+}
+
+async function scheduleGoalNag(goal: Goal): Promise<void> {
+  if (!goal.repeatUntilDone || !goal.isActive) return;
+  if (goal.completedCount >= goal.targetCount) return;
+  await Notifications.scheduleNotificationAsync({
+    content: {
+      title: `${goal.emoji?.trim() || '⏰'} ${goal.title} - still not done`,
+      body: `${goal.completedCount}/${goal.targetCount} ${PERIOD_WORD[goal.period]}. Open the app to log it or turn this off.`,
+      sound: true,
+      data: { kind: 'goal-nag', goalId: goal.id, screen: '/(tabs)/goals' },
+    },
+    trigger: nagTrigger(),
+  });
+}
+
+async function scheduleReminderNag(reminder: Reminder): Promise<void> {
+  if (!reminder.repeatUntilDone || !reminder.enabled || !reminder.isActive) return;
+  if (!isReminderOverdue(reminder)) return;
+  await Notifications.scheduleNotificationAsync({
+    content: {
+      title: `${reminder.title} - still pending`,
+      body: 'Mark it done or turn off reminders for this to stop.',
+      sound: true,
+      data: { kind: 'reminder-nag', reminderId: reminder.id, screen: '/(tabs)/goals' },
+    },
+    trigger: nagTrigger(),
+  });
+}
+
+/**
+ * Safety-net cancel for a single goal/reminder's nag loop (e.g. called right
+ * after it's marked done or turned off from code paths that don't already
+ * trigger a full resync). A full resync already rebuilds every schedule from
+ * scratch, skipping nags for anything that's done/disabled, so this just
+ * forces that rebuild.
+ */
+export async function cancelNagNotifications(_kind: 'goal' | 'reminder', _id: string): Promise<void> {
+  await resyncNotificationSchedules();
 }
 
 function getSteps(remindersPerPeriod: number, max: number): number[] {
@@ -269,10 +326,12 @@ export async function resyncNotificationSchedules() {
   const goals = await getActiveGoals();
   for (const goal of goals) {
     await scheduleGoalReminders(goal);
+    await scheduleGoalNag(goal);
   }
   const reminders = await getActiveReminders();
   for (const reminder of reminders) {
     await scheduleUserReminder(reminder);
+    await scheduleReminderNag(reminder);
   }
   const expensePrompts = await getActiveExpensePrompts();
   for (const prompt of expensePrompts) {

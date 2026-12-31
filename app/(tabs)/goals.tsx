@@ -4,6 +4,7 @@ import {
   restoreGoal,
   getActiveGoals,
   getGoalProgressSummary,
+  type GoalProgressSummary,
   syncGoalPeriods,
 } from "@/lib/goals";
 import {
@@ -65,20 +66,20 @@ const PERIOD_LABEL: Record<Goal["period"], string> = {
 
 function GoalCard({
   goal,
-  totalDone,
-  thisMonthDone,
+  summary,
   onIncrement,
   onDecrement,
   onEdit,
   onDelete,
+  onExplore,
 }: {
   goal: Goal;
-  totalDone: number;
-  thisMonthDone: number;
+  summary?: GoalProgressSummary;
   onIncrement: () => void;
   onDecrement: () => void;
   onEdit: () => void;
   onDelete: () => void;
+  onExplore: () => void;
 }) {
   const { colors } = useTheme();
   const progress = Math.min(
@@ -142,21 +143,43 @@ function GoalCard({
       >
         <View style={styles.statCol}>
           <Text style={[styles.statValue, { color: colors.text }]}>
-            {totalDone}
+            {summary ? `${summary.thisMonthDone} / ${summary.thisMonthMissed}` : "-"}
+          </Text>
+          <Text style={[styles.statLabel, { color: colors.muted }]}>
+            This month done / missed
+          </Text>
+        </View>
+        <View style={styles.statCol}>
+          <Text style={[styles.statValue, { color: colors.text }]}>
+            {summary ? `${summary.thisYearDone} / ${summary.thisYearMissed}` : "-"}
+          </Text>
+          <Text style={[styles.statLabel, { color: colors.muted }]}>
+            This year done / missed
+          </Text>
+        </View>
+        <View style={styles.statCol}>
+          <Text style={[styles.statValue, { color: colors.text }]}>
+            {summary ? summary.totalDone : goal.completedCount}
           </Text>
           <Text style={[styles.statLabel, { color: colors.muted }]}>
             Total done
           </Text>
         </View>
-        <View style={styles.statCol}>
-          <Text style={[styles.statValue, { color: colors.text }]}>
-            {thisMonthDone}
-          </Text>
-          <Text style={[styles.statLabel, { color: colors.muted }]}>
-            Done this month
-          </Text>
-        </View>
       </View>
+      {goal.repeatUntilDone ? (
+        <Text style={[styles.goalMeta, { color: colors.muted, marginTop: 4 }]}>
+          🔁 Keeps reminding until done
+        </Text>
+      ) : null}
+
+      <TouchableOpacity
+        style={[styles.exploreBtn, { borderColor: colors.border }]}
+        onPress={onExplore}
+      >
+        <Text style={[styles.exploreBtnText, { color: colors.primary }]}>
+          Explore data
+        </Text>
+      </TouchableOpacity>
 
       <View style={styles.actionsRow}>
         <TouchableOpacity
@@ -400,9 +423,7 @@ export default function GoalsScreen() {
   const [goals, setGoals] = useState<Goal[]>([]);
   const [reminders, setReminders] = useState<Reminder[]>([]);
   const [expensePrompts, setExpensePrompts] = useState<ExpensePrompt[]>([]);
-  const [summaries, setSummaries] = useState<
-    Record<string, { totalDone: number; thisMonthDone: number }>
-  >({});
+  const [summaries, setSummaries] = useState<Record<string, GoalProgressSummary>>({});
 
   const loadGoals = useCallback(async () => {
     setLoading(true);
@@ -415,9 +436,7 @@ export default function GoalsScreen() {
       })),
     );
     setSummaries(
-      summaryRows.reduce<
-        Record<string, { totalDone: number; thisMonthDone: number }>
-      >((acc, row) => {
+      summaryRows.reduce<Record<string, GoalProgressSummary>>((acc, row) => {
         acc[row.goalId] = row.summary;
         return acc;
       }, {}),
@@ -474,9 +493,7 @@ export default function GoalsScreen() {
       })),
     );
     setSummaries(
-      summaryRows.reduce<
-        Record<string, { totalDone: number; thisMonthDone: number }>
-      >((acc, row) => {
+      summaryRows.reduce<Record<string, GoalProgressSummary>>((acc, row) => {
         acc[row.goalId] = row.summary;
         return acc;
       }, {}),
@@ -732,9 +749,12 @@ export default function GoalsScreen() {
             <GoalCard
               key={goal.id}
               goal={goal}
-              totalDone={summaries[goal.id]?.totalDone ?? goal.completedCount}
-              thisMonthDone={
-                summaries[goal.id]?.thisMonthDone ?? goal.completedCount
+              summary={summaries[goal.id]}
+              onExplore={() =>
+                router.push({
+                  pathname: "/goal-detail",
+                  params: { goalId: goal.id },
+                })
               }
               onIncrement={async () => {
                 await adjustGoalProgress(goal.id, 1);
@@ -862,6 +882,14 @@ const styles = StyleSheet.create({
   statCol: { alignItems: "center", flex: 1 },
   statValue: { fontSize: 18, fontWeight: "800" },
   statLabel: { fontSize: 11, marginTop: 2 },
+  exploreBtn: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingVertical: 8,
+    alignItems: "center",
+    marginTop: 10,
+  },
+  exploreBtnText: { fontSize: 13, fontWeight: "700" },
   actionsRow: {
     flexDirection: "row",
     alignItems: "center",

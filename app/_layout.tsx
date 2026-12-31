@@ -251,6 +251,13 @@ function RootLayoutContent() {
           }}
         />
         <Stack.Screen
+          name="goal-detail"
+          options={{
+            presentation: "modal",
+            animation: "slide_from_bottom",
+          }}
+        />
+        <Stack.Screen
           name="assistant"
           options={{
             animation: "slide_from_right",

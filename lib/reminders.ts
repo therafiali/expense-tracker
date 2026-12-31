@@ -264,6 +264,7 @@ export interface UpsertReminderInput {
   monthDay?: number;
   intervalDays?: number;
   fireDates?: string[];
+  repeatUntilDone?: boolean;
   enabled?: boolean;
   isActive?: boolean;
 }
@@ -295,6 +296,7 @@ export async function upsertReminder(input: UpsertReminderInput): Promise<Remind
             : undefined,
         lastCompletedAt: input.kind === 'interval' ? existing.lastCompletedAt : undefined,
         fireDates: input.kind === 'multi' ? (input.fireDates ?? []) : undefined,
+        repeatUntilDone: input.repeatUntilDone ?? existing.repeatUntilDone ?? false,
         enabled: input.enabled ?? existing.enabled,
         isActive: input.isActive ?? true,
         updatedAt: nowIso,
@@ -319,6 +321,7 @@ export async function upsertReminder(input: UpsertReminderInput): Promise<Remind
     intervalDays: input.kind === 'interval' ? clampIntervalDays(input.intervalDays) : undefined,
     intervalStartAt: input.kind === 'interval' ? (prior?.intervalStartAt ?? nowIso) : undefined,
     fireDates: input.kind === 'multi' ? (input.fireDates ?? []) : undefined,
+    repeatUntilDone: input.repeatUntilDone ?? false,
     enabled: input.enabled ?? true,
     isActive: input.isActive ?? true,
     createdAt: prior?.createdAt ?? nowIso,
@@ -353,6 +356,14 @@ export async function markReminderDone(id: string): Promise<Reminder | null> {
   if (idx < 0) return null;
 
   const existing = reminders[idx];
+  if (existing.repeatUntilDone) {
+    try {
+      const { cancelNagNotifications } = await import('./notifications');
+      await cancelNagNotifications('reminder', existing.id);
+    } catch (e) {
+      console.warn('[reminders] nag cancel failed:', e);
+    }
+  }
   if (existing.kind !== 'interval') return existing;
 
   const next: Reminder = {
@@ -378,6 +389,12 @@ export async function archiveReminder(id: string): Promise<void> {
   const archived = updated.find((reminder) => reminder.id === id);
   if (archived) {
     pushReminder(archived).catch((err) => console.error('Reminder archive sync failed:', err));
+    try {
+      const { cancelNagNotifications } = await import('./notifications');
+      await cancelNagNotifications('reminder', id);
+    } catch (e) {
+      console.warn('[reminders] nag cancel failed:', e);
+    }
   }
   requestSyncNow();
 }
