@@ -17,7 +17,7 @@ export function ActionDock() {
       icon: ArrowUpRight, 
       label: 'Income', 
       color: palette.primaryDark, 
-      onPress: () => router.push('/add-income') 
+      onPress: () => router.push({ pathname: '/add-transaction', params: { type: 'income' } }) 
     },
     { 
       id: 'reports', 
@@ -32,14 +32,14 @@ export function ActionDock() {
       label: 'Add', 
       color: '#FFFFFF', 
       isPrimary: true,
-      onPress: () => router.push('/add-expense') 
+      onPress: () => router.push({ pathname: '/add-transaction', params: { type: 'expense' } }) 
     },
     { 
       id: 'history', 
       icon: History, 
       label: 'History', 
       color: '#F59E0B', 
-      onPress: () => console.log('History clicked') 
+      onPress: () => router.push('/charts') 
     },
     { 
       id: 'settings', 
@@ -55,7 +55,8 @@ export function ActionDock() {
       entering={FadeInUp.delay(500)}
       style={[
         styles.container, 
-        { bottom: Math.max(insets.bottom, 16) + 24 }
+        // Float above the shared tab bar (pill ≈ 68pt + safe-area), not over it.
+        { bottom: Math.max(insets.bottom, 12) + 92 }
       ]}
     >
       <View style={styles.dockWrapper}>

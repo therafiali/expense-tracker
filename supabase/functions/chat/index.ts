@@ -114,6 +114,7 @@ async function handle(req: Request) {
     progress: loaded.progress,
     reminders: loaded.reminders,
     prompts: devicePrompts,
+    categoryNames: loaded.categoryNames,
     currency,
     today,
     offset,
@@ -276,11 +277,12 @@ async function loadCurrency(supabase: SupabaseClient, userId: string) {
 }
 
 async function loadRecords(supabase: SupabaseClient, userId: string) {
-  const [transactions, goals, progress, reminders] = await Promise.all([
+  const [transactions, goals, progress, reminders, categoryNames] = await Promise.all([
     loadTransactions(supabase, userId),
     loadTable(supabase, 'goals', 'id, title, emoji, target_count, completed_count, period, is_active', userId, 100),
     loadTable(supabase, 'goal_progress', 'goal_id, date_key, count', userId, 2000),
     loadReminders(supabase, userId),
+    loadCategoryNames(supabase, userId),
   ])
   return {
     transactions: transactions.rows,
@@ -288,7 +290,29 @@ async function loadRecords(supabase: SupabaseClient, userId: string) {
     goals,
     progress,
     reminders,
+    categoryNames,
   }
+}
+
+/**
+ * Canonical category names for this user (lowercased → display name), so the
+ * snapshot groups transaction text under the names the app actually uses.
+ * Missing table (migration not deployed) or a denied read falls back to the
+ * static alias map in normalizeCategory.
+ */
+async function loadCategoryNames(supabase: SupabaseClient, userId: string) {
+  const names = new Map<string, string>()
+  const { data, error } = await supabase
+    .from('categories')
+    .select('name')
+    .eq('user_id', userId)
+    .limit(500)
+  if (error || !data) return names
+  for (const row of data as { name: string }[]) {
+    const name = String(row.name ?? '').trim()
+    if (name) names.set(name.toLowerCase(), name)
+  }
+  return names
 }
 
 async function loadTransactions(supabase: SupabaseClient, userId: string) {
@@ -354,12 +378,13 @@ function buildSnapshot(input: {
   progress: Record<string, unknown>[]
   reminders: Record<string, unknown>[]
   prompts: string[]
+  categoryNames: Map<string, string>
   currency: string
   today: string
   offset: number
 }) {
   const txs = input.rows
-    .map((row) => toTx(row, input.offset))
+    .map((row) => toTx(row, input.offset, input.categoryNames))
     .filter((tx): tx is Tx => tx !== null)
   const symbol = CURRENCY_SYMBOLS[input.currency] ?? ''
   const lines = [
@@ -396,7 +421,7 @@ function buildSnapshot(input: {
   for (const row of input.reminders) {
     if (row.is_active === false) continue
     if (asString(row.id).startsWith(PLANNED_PREFIX)) {
-      const plannedLine = formatPlanned(row, input.offset)
+      const plannedLine = formatPlanned(row, input.offset, input.categoryNames)
       if (plannedLine) planned.push(plannedLine)
       continue
     }
@@ -412,7 +437,7 @@ function buildSnapshot(input: {
   return lines.filter((line) => line !== undefined).join('\n')
 }
 
-function toTx(row: Record<string, unknown>, offset: number): Tx | null {
+function toTx(row: Record<string, unknown>, offset: number, categoryNames: Map<string, string>): Tx | null {
   const amount = asNumber(row.amount)
   const day = localDay(asString(row.date), offset)
   if (!day || amount < 0) return null
@@ -424,7 +449,7 @@ function toTx(row: Record<string, unknown>, offset: number): Tx | null {
   return {
     amount,
     type,
-    category: type === 'expense' ? normalizeCategory(asString(row.category)) : '',
+    category: type === 'expense' ? normalizeCategory(asString(row.category), categoryNames) : '',
     note: clip(asString(row.note), 80),
     day,
     paidWith,
@@ -510,7 +535,7 @@ function formatGoals(goals: Record<string, unknown>[], progress: Record<string, 
     .join('\n')
 }
 
-function formatPlanned(row: Record<string, unknown>, offset: number) {
+function formatPlanned(row: Record<string, unknown>, offset: number, categoryNames: Map<string, string>) {
   const id = asString(row.id)
   if (!id.startsWith(PLANNED_PREFIX)) return ''
   let parsed: { tag?: string; amount?: unknown; category?: unknown; memo?: unknown }
@@ -521,7 +546,7 @@ function formatPlanned(row: Record<string, unknown>, offset: number) {
   }
   if (parsed.tag !== PLANNED_TAG || !Number.isFinite(asNumber(parsed.amount)) || asNumber(parsed.amount) <= 0) return ''
   const day = row.fire_at ? localDay(asString(row.fire_at), offset) : 'unscheduled'
-  const category = parsed.category ? normalizeCategory(asString(parsed.category)) : 'Uncategorized'
+  const category = parsed.category ? normalizeCategory(asString(parsed.category), categoryNames) : 'Uncategorized'
   const memo = parsed.memo ? clip(asString(parsed.memo), 80) : ''
   return `${day} | ${fmt(asNumber(parsed.amount))} | ${category}${memo ? ` | ${memo}` : ''}`
 }
@@ -590,10 +615,11 @@ function shiftMonth(month: string, delta: number) {
   return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}`
 }
 
-function normalizeCategory(category: string) {
+function normalizeCategory(category: string, categoryNames: Map<string, string>) {
   const trimmed = category.trim()
   if (!trimmed) return 'Uncategorized'
-  return CATEGORY_ALIASES[trimmed] ?? trimmed
+  // Prefer the user's own category names, then the legacy alias, then as-is.
+  return categoryNames.get(trimmed.toLowerCase()) ?? CATEGORY_ALIASES[trimmed] ?? trimmed
 }
 
 function fmt(amount: number) {

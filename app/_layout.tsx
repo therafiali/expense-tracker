@@ -263,6 +263,34 @@ function RootLayoutContent() {
             animation: "slide_from_right",
           }}
         />
+        <Stack.Screen
+          name="categories"
+          options={{
+            presentation: "modal",
+            animation: "slide_from_bottom",
+          }}
+        />
+        <Stack.Screen
+          name="add-budget"
+          options={{
+            presentation: "modal",
+            animation: "slide_from_bottom",
+          }}
+        />
+        <Stack.Screen
+          name="add-recurring"
+          options={{
+            presentation: "modal",
+            animation: "slide_from_bottom",
+          }}
+        />
+        <Stack.Screen
+          name="recurring"
+          options={{
+            presentation: "modal",
+            animation: "slide_from_bottom",
+          }}
+        />
       </Stack>
       <StatusBar style={isDark ? "light" : "dark"} />
       <ToastHost />

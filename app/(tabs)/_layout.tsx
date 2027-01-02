@@ -34,6 +34,7 @@ function CustomTabBar() {
 
   const onGoals = isActive('/(tabs)/goals');
   const onReports = isActive('/(tabs)/reports');
+  const onHome = isActive('/(tabs)/');
 
   const fabLabel = onReports
     ? 'Print report'
@@ -130,22 +131,26 @@ function CustomTabBar() {
         })}
       </View>
 
-      <TouchableOpacity
-        style={[styles.fabOuter, fabShadow]}
-        onPress={onFabPress}
-        activeOpacity={0.88}
-        accessibilityRole="button"
-        accessibilityLabel={fabLabel}
-      >
-        <LinearGradient
-          colors={[...chartGradients.fab]}
-          start={{ x: 0.15, y: 0 }}
-          end={{ x: 0.85, y: 1 }}
-          style={styles.fabGradient}
+      {/* Home mounts ActionDock as its quick-action surface — don't show two
+          competing add-entry points there. Other tabs keep the FAB. */}
+      {!onHome && (
+        <TouchableOpacity
+          style={[styles.fabOuter, fabShadow]}
+          onPress={onFabPress}
+          activeOpacity={0.88}
+          accessibilityRole="button"
+          accessibilityLabel={fabLabel}
         >
-          <FabIcon size={28} color="#FFFFFF" strokeWidth={2.5} />
-        </LinearGradient>
-      </TouchableOpacity>
+          <LinearGradient
+            colors={[...chartGradients.fab]}
+            start={{ x: 0.15, y: 0 }}
+            end={{ x: 0.85, y: 1 }}
+            style={styles.fabGradient}
+          >
+            <FabIcon size={28} color="#FFFFFF" strokeWidth={2.5} />
+          </LinearGradient>
+        </TouchableOpacity>
+      )}
     </View>
   );
 }

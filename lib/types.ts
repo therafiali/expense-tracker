@@ -2,6 +2,64 @@ import { format } from 'date-fns';
 
 export type Category = string;
 
+/**
+ * A real category record (table `categories`). `Category` above stays a plain
+ * string — the denormalized display name kept on transactions for backward
+ * compatibility; `Transaction.categoryId` points here.
+ */
+export interface CategoryRecord {
+  id: string; // uuid
+  name: string;
+  icon?: string;
+  type: 'income' | 'expense' | 'both';
+  isArchived: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Soft spending limit per category (or overall when categoryId is unset). Never blocks saving. */
+export interface Budget {
+  id: string; // uuid
+  /** Unset = overall budget across all expenses. */
+  categoryId?: string;
+  period: 'weekly' | 'monthly';
+  limitAmount: number;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type RecurringFrequency = 'daily' | 'weekly' | 'monthly' | 'yearly';
+
+/**
+ * An auto-posting transaction rule. A scheduled server function inserts the
+ * resulting transactions row when an occurrence is due (auto-post, not a
+ * reminder); `lastPostedOn` records posting history.
+ */
+export interface RecurringTransaction {
+  id: string; // uuid
+  amount: number;
+  type: 'income' | 'expense';
+  categoryId?: string;
+  /** Denormalized display fallback, same as Transaction.category. */
+  category?: string;
+  note?: string;
+  frequency: RecurringFrequency;
+  /** 1-31 for monthly/yearly. */
+  dayOfMonth?: number;
+  /** 0-6 (Sunday-Saturday) for weekly. */
+  weekday?: number;
+  /** yyyy-MM-dd */
+  startDate: string;
+  /** yyyy-MM-dd, unset = runs forever. */
+  endDate?: string;
+  /** yyyy-MM-dd of the last occurrence posted to transactions. */
+  lastPostedOn?: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** How an expense was paid. Older records without this field count as cash. */
 export type PaidWith = 'cash' | 'online';
 
@@ -29,6 +87,8 @@ export interface Transaction {
   date: string; // ISO string
   note?: string;
   category?: Category;
+  /** Points at a `categories` row; `category` above remains the display fallback. */
+  categoryId?: string;
   type: 'income' | 'expense';
   /** Only used for expenses. Missing values are treated as cash. */
   paidWith?: PaidWith;

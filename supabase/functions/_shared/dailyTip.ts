@@ -75,6 +75,7 @@ export async function tipForUser(supabase: SupabaseClient, userId: string, offse
 async function loadBrief(supabase: SupabaseClient, userId: string, offsetMinutes: number, today: string) {
   const currencyResult = await supabase.from('profiles').select('currency').eq('id', userId).maybeSingle()
   const currency = String(currencyResult.data?.currency || 'USD')
+  const categoryNamesPromise = loadCategoryNames(supabase, userId)
   let tx = await supabase
     .from('transactions')
     .select('amount, type, category, note, date, paid_with')
@@ -89,13 +90,14 @@ async function loadBrief(supabase: SupabaseClient, userId: string, offsetMinutes
       .order('date', { ascending: false })
       .limit(1500)
   }
+  const categoryNames = await categoryNamesPromise
 
   const rows: Row[] = (tx.data ?? []).map((row) => {
     const record = row as Record<string, unknown>
     return {
       amount: Number(record.amount) || 0,
       type: record.type === 'income' ? 'income' : 'expense',
-      category: normalizeCategory(String(record.category ?? '')),
+      category: normalizeCategory(String(record.category ?? ''), categoryNames),
       note: String(record.note ?? ''),
       paidWith: record.paid_with === 'online' ? 'online' : 'cash',
       day: localDay(String(record.date ?? ''), offsetMinutes),
@@ -167,10 +169,27 @@ function money(amount: number, currency: string) {
   return `${currency} ${text}`
 }
 
-function normalizeCategory(category: string) {
+/**
+ * Canonical category names for this user (lowercased → display name) so tips
+ * group spending under the names the app uses. The table may not exist before
+ * the categories migration deploys — then the alias map still applies.
+ */
+async function loadCategoryNames(supabase: SupabaseClient, userId: string) {
+  const names = new Map<string, string>()
+  const { data, error } = await supabase.from('categories').select('name').eq('user_id', userId).limit(500)
+  if (error || !data) return names
+  for (const row of data as { name: string }[]) {
+    const name = String(row.name ?? '').trim()
+    if (name) names.set(name.toLowerCase(), name)
+  }
+  return names
+}
+
+function normalizeCategory(category: string, categoryNames: Map<string, string>) {
   const trimmed = category.trim()
   if (!trimmed) return 'Uncategorized'
-  return CATEGORY_ALIASES[trimmed] ?? trimmed
+  // Prefer the user's own category names, then the legacy alias, then as-is.
+  return categoryNames.get(trimmed.toLowerCase()) ?? CATEGORY_ALIASES[trimmed] ?? trimmed
 }
 
 async function composeTip(snapshot: string): Promise<Tip> {

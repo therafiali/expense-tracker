@@ -1,7 +1,7 @@
 import { cloudSessionIsUsable, getCloudSession, supabase } from './supabase';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { Session } from '@supabase/supabase-js';
-import { getMonthKey, Goal, GoalProgressEntry, MonthData, Reminder, Transaction, UserProfile, normalizeExpenseTag } from './types';
+import { getMonthKey, Budget, CategoryRecord, Goal, GoalProgressEntry, MonthData, RecurringTransaction, Reminder, Transaction, UserProfile, normalizeExpenseTag } from './types';
 import { parseISO } from 'date-fns';
 import { DeviceEventEmitter } from 'react-native';
 import { ensureValidTransactionId, isValidUuid } from './ids';
@@ -56,11 +56,16 @@ const UPSERT_CHUNK_SIZE = 80;
 const GOALS_STORAGE_KEY = 'goals_v1';
 const GOAL_PROGRESS_STORAGE_KEY = 'goal_progress_v1';
 const REMINDERS_STORAGE_KEY = 'reminders_v1';
+const CATEGORIES_STORAGE_KEY = 'categories_v1';
+const BUDGETS_STORAGE_KEY = 'budgets_v1';
+const RECURRING_STORAGE_KEY = 'recurring_v1';
 
 /** True after a save confirms the expense tag column exists. False if that column is not there yet. */
 let expenseTagColumn: boolean | null = null;
 /** True once the paid_with column is confirmed; only the legacy upsert path needs it. */
 let paidWithColumn: boolean | null = null;
+/** True once the category_id column is confirmed; only the legacy upsert path needs it. */
+let categoryIdColumn: boolean | null = null;
 
 /** Edit time sent for rows without a known edit time: never wins an update. */
 const TX_EPOCH = '1970-01-01T00:00:00.000Z';
@@ -69,9 +74,47 @@ const TX_UPSERT_RPC = 'transactions_upsert_if_newer';
 const GOALS_UPSERT_RPC = 'goals_upsert_if_newer';
 const GOAL_PROGRESS_UPSERT_RPC = 'goal_progress_upsert_if_newer';
 const REMINDERS_UPSERT_RPC = 'reminders_upsert_if_newer';
+const CATEGORIES_UPSERT_RPC = 'categories_upsert_if_newer';
+const BUDGETS_UPSERT_RPC = 'budgets_upsert_if_newer';
+const RECURRING_UPSERT_RPC = 'recurring_transactions_upsert_if_newer';
 
 /** RPC names confirmed missing; those calls fall back to a plain upsert. */
 const missingUpsertRpcs = new Set<string>();
+
+/** True once at least one categories pull succeeded this session (even with 0 rows). */
+let categoriesPullSucceeded = false;
+
+export function hasCategoriesPulled(): boolean {
+  return categoriesPullSucceeded;
+}
+
+/**
+ * Push category rows referenced by `categoryIds` before rows that carry a
+ * `category_id` FK, so a category created offline is on the server before the
+ * transaction/budget/recurring row that references it. No-op for ids that are
+ * not locally stored (nothing to push) or not UUIDs (virtual picker entries).
+ */
+async function ensureCategoryRowsPushed(categoryIds: (string | null | undefined)[]): Promise<void> {
+  const wanted = [...new Set(categoryIds.filter((id): id is string => isValidUuid(id)))];
+  if (wanted.length === 0) return;
+
+  try {
+    const session = await getSessionWithBriefRetry();
+    if (!session) return;
+    const raw = await AsyncStorage.getItem(CATEGORIES_STORAGE_KEY);
+    const records: { id: string }[] = raw ? JSON.parse(raw) : [];
+    const byId = new Map(records.map((r) => [r.id, r]));
+    const rows = wanted
+      .map((id) => byId.get(id))
+      .filter((r): r is { id: string } => !!r)
+      .map((r) => rowFromCategory(session.user.id, r as CategoryRecord));
+    if (rows.length === 0) return;
+    await upsertEntityRowsIfNewer(CATEGORIES_UPSERT_RPC, 'categories', rows);
+  } catch (error) {
+    // Non-fatal: the regular categories sync will retry.
+    console.warn('[sync] ensureCategoryRowsPushed failed:', error);
+  }
+}
 
 function missingNamedColumn(error: { message?: string; code?: string } | null | undefined, column: string) {
   if (!error) return false;
@@ -80,7 +123,11 @@ function missingNamedColumn(error: { message?: string; code?: string } | null | 
 
 /** True when the error says the database lacks an optional transactions column. */
 function missingOptionalTxColumn(error: { message?: string; code?: string } | null | undefined) {
-  return missingNamedColumn(error, 'paid_with') || missingNamedColumn(error, 'expense_tag');
+  return (
+    missingNamedColumn(error, 'paid_with') ||
+    missingNamedColumn(error, 'expense_tag') ||
+    missingNamedColumn(error, 'category_id')
+  );
 }
 
 /** True when the error means the conditional upsert from the migration is not deployed yet. */
@@ -88,6 +135,52 @@ function missingUpsertRpc(error: { message?: string; code?: string } | null | un
   if (!error) return false;
   if (error.code === 'PGRST202' || error.code === '42883') return true;
   return new RegExp(rpc, 'i').test(error.message ?? '');
+}
+
+/** True when the error means the table itself does not exist yet (migration not deployed). */
+function missingTable(error: { message?: string; code?: string } | null | undefined, table: string) {
+  if (!error) return false;
+  if (error.code === '42P01') return true;
+  return new RegExp(`"${table}"\\s+does not exist|relation\\s+"[^"]*${table}"`, 'i').test(
+    error.message ?? '',
+  );
+}
+
+/** Tables whose migration ships table+RPC together; absent until it deploys. */
+const missingEntityTables = new Set<string>();
+
+/**
+ * Upsert for entities created after the fallback pattern existed (categories,
+ * budgets, recurring): their table and RPC land in the same migration, so
+ * before it deploys there is nothing to fall back to — skip quietly instead of
+ * toasting an error the user cannot fix.
+ */
+async function upsertEntityRowsIfNewer(
+  rpc: string,
+  table: string,
+  rows: Record<string, unknown>[],
+): Promise<{ error: { message?: string } | null }> {
+  if (missingEntityTables.has(table)) return { error: null };
+
+  if (!missingUpsertRpcs.has(rpc)) {
+    const { error } = await supabase.rpc(rpc, { p_rows: rows });
+    if (!error) return { error: null };
+    if (missingUpsertRpc(error, rpc)) {
+      missingUpsertRpcs.add(rpc);
+    } else if (missingTable(error, table)) {
+      missingEntityTables.add(table);
+      return { error: null };
+    } else {
+      return { error };
+    }
+  }
+
+  const { error } = await supabase.from(table).upsert(rows, { onConflict: 'id' });
+  if (missingTable(error, table)) {
+    missingEntityTables.add(table);
+    return { error: null };
+  }
+  return { error };
 }
 
 /**
@@ -162,7 +255,7 @@ function mergeMonthData(local: MonthData, cloud: MonthData, tagFromCloud: boolea
 function rowFromTransaction(
   userId: string,
   t: Transaction & { id: string },
-  include: { paidWith?: boolean; tag?: boolean } = {},
+  include: { paidWith?: boolean; tag?: boolean; categoryId?: boolean } = {},
 ) {
   const expense = t.type === 'expense';
   return {
@@ -171,6 +264,7 @@ function rowFromTransaction(
     amount: t.amount,
     type: t.type,
     category: t.category ?? null,
+    ...(include.categoryId !== false ? { category_id: t.categoryId ?? null } : {}),
     note: t.note ?? null,
     date: t.date,
     // The edit time drives last-write-wins; legacy rows without one never win an update.
@@ -209,12 +303,14 @@ async function upsertTransactionChunk(
   // Legacy path: unconditional upsert, dropping optional columns the database does not have yet.
   let paidWith = paidWithColumn !== false;
   let tag = expenseTagColumn !== false;
+  let categoryId = categoryIdColumn !== false;
   for (;;) {
-    const payload = rows.map((t) => rowFromTransaction(userId, t, { paidWith, tag }));
+    const payload = rows.map((t) => rowFromTransaction(userId, t, { paidWith, tag, categoryId }));
     const { error } = await supabase.from('transactions').upsert(payload, { onConflict: 'id' });
     if (!error) {
       paidWithColumn = paidWith;
       expenseTagColumn = tag;
+      categoryIdColumn = categoryId;
       return { error: null };
     }
     if (paidWith && missingNamedColumn(error, 'paid_with')) {
@@ -225,6 +321,11 @@ async function upsertTransactionChunk(
     if (tag && missingNamedColumn(error, 'expense_tag')) {
       tag = false;
       expenseTagColumn = false;
+      continue;
+    }
+    if (categoryId && missingNamedColumn(error, 'category_id')) {
+      categoryId = false;
+      categoryIdColumn = false;
       continue;
     }
     return { error };
@@ -309,6 +410,101 @@ function reminderFromRow(row: Record<string, unknown>): Reminder {
   };
 }
 
+function rowFromCategory(userId: string, category: CategoryRecord) {
+  return {
+    id: category.id,
+    user_id: userId,
+    name: category.name,
+    icon: category.icon ?? null,
+    type: category.type,
+    is_archived: category.isArchived,
+    created_at: category.createdAt,
+    updated_at: category.updatedAt,
+  };
+}
+
+function categoryFromRow(row: Record<string, unknown>): CategoryRecord {
+  const typeRaw = String(row.type ?? 'both');
+  return {
+    id: String(row.id),
+    name: String(row.name ?? ''),
+    icon: row.icon != null ? String(row.icon) : undefined,
+    type: typeRaw === 'income' || typeRaw === 'expense' ? typeRaw : 'both',
+    isArchived: Boolean(row.is_archived),
+    createdAt: String(row.created_at ?? new Date().toISOString()),
+    updatedAt: String(row.updated_at ?? new Date().toISOString()),
+  };
+}
+
+function rowFromBudget(userId: string, budget: Budget) {
+  return {
+    id: budget.id,
+    user_id: userId,
+    category_id: budget.categoryId ?? null,
+    period: budget.period,
+    limit_amount: budget.limitAmount,
+    is_active: budget.isActive,
+    created_at: budget.createdAt,
+    updated_at: budget.updatedAt,
+  };
+}
+
+function budgetFromRow(row: Record<string, unknown>): Budget {
+  return {
+    id: String(row.id),
+    categoryId: row.category_id != null ? String(row.category_id) : undefined,
+    period: row.period === 'weekly' ? 'weekly' : 'monthly',
+    limitAmount: Number(row.limit_amount ?? 0),
+    isActive: Boolean(row.is_active),
+    createdAt: String(row.created_at ?? new Date().toISOString()),
+    updatedAt: String(row.updated_at ?? new Date().toISOString()),
+  };
+}
+
+function rowFromRecurring(userId: string, rule: RecurringTransaction) {
+  return {
+    id: rule.id,
+    user_id: userId,
+    amount: rule.amount,
+    type: rule.type,
+    category_id: rule.categoryId ?? null,
+    category: rule.category ?? null,
+    note: rule.note ?? null,
+    frequency: rule.frequency,
+    day_of_month: rule.dayOfMonth ?? null,
+    weekday: rule.weekday ?? null,
+    start_date: rule.startDate,
+    end_date: rule.endDate ?? null,
+    last_posted_on: rule.lastPostedOn ?? null,
+    is_active: rule.isActive,
+    created_at: rule.createdAt,
+    updated_at: rule.updatedAt,
+  };
+}
+
+function recurringFromRow(row: Record<string, unknown>): RecurringTransaction {
+  const freqRaw = String(row.frequency ?? 'monthly');
+  const frequency: RecurringTransaction['frequency'] =
+    freqRaw === 'daily' || freqRaw === 'weekly' || freqRaw === 'yearly' ? freqRaw : 'monthly';
+  return {
+    id: String(row.id),
+    amount: typeof row.amount === 'number' ? row.amount : Number(row.amount ?? 0),
+    type: row.type === 'income' ? 'income' : 'expense',
+    categoryId: row.category_id != null ? String(row.category_id) : undefined,
+    category: row.category != null ? String(row.category) : undefined,
+    note: row.note != null ? String(row.note) : undefined,
+    frequency,
+    dayOfMonth: row.day_of_month != null ? Number(row.day_of_month) : undefined,
+    weekday: row.weekday != null ? Number(row.weekday) : undefined,
+    startDate: String(row.start_date ?? ''),
+    endDate: row.end_date != null ? String(row.end_date) : undefined,
+    lastPostedOn: row.last_posted_on != null ? String(row.last_posted_on) : undefined,
+    isActive: Boolean(row.is_active),
+    createdAt: String(row.created_at ?? new Date().toISOString()),
+    updatedAt: String(row.updated_at ?? new Date().toISOString()),
+  };
+}
+
 /**
  * Push all local month files to Supabase (upsert by transaction id).
  * Rewrites legacy non-UUID ids (e.g. "4hv2n") before upload.
@@ -349,6 +545,7 @@ export const syncLocalToCloud = async (issues: SyncIssue[] = []) => {
       const chunk = allTransactions.slice(i, i + UPSERT_CHUNK_SIZE);
       if (chunk.length === 0) continue;
 
+      await ensureCategoryRowsPushed(chunk.map((t) => t.categoryId));
       const { error } = await upsertTransactionChunk(userId, chunk);
 
       if (error) collectSyncError(issues, 'Upload transactions', error);
@@ -419,6 +616,7 @@ export const syncCloudToLocal = async (issues: SyncIssue[] = []) => {
       updatedAt: t.updated_at != null ? String(t.updated_at) : undefined,
       note: t.note != null ? String(t.note) : undefined,
       category: t.category != null ? String(t.category) : undefined,
+      categoryId: t.category_id != null ? String(t.category_id) : undefined,
       type: t.type as Transaction['type'],
       paidWith: paidWithRaw === 'online' || paidWithRaw === 'cash' ? paidWithRaw : undefined,
       tag: normalizeExpenseTag(t.expense_tag ?? t.tag),
@@ -529,6 +727,111 @@ export const syncRemindersCloudToLocal = async (issues: SyncIssue[] = []) => {
   }
 };
 
+export const syncCategoriesLocalToCloud = async (issues: SyncIssue[] = []) => {
+  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+
+  const raw = await AsyncStorage.getItem(CATEGORIES_STORAGE_KEY);
+  const categories: CategoryRecord[] = raw ? JSON.parse(raw) : [];
+  const rows = categories.map((category) => rowFromCategory(session.user.id, category));
+  for (let i = 0; i < rows.length; i += UPSERT_CHUNK_SIZE) {
+    const chunk = rows.slice(i, i + UPSERT_CHUNK_SIZE);
+    if (chunk.length === 0) continue;
+    const { error } = await upsertEntityRowsIfNewer(CATEGORIES_UPSERT_RPC, 'categories', chunk);
+    if (error) collectSyncError(issues, 'Upload categories', error);
+  }
+};
+
+export const syncCategoriesCloudToLocal = async (issues: SyncIssue[] = []) => {
+  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+
+  const { data: rows, error } = await supabase
+    .from('categories')
+    .select('*')
+    .order('updated_at', { ascending: false });
+  if (error) {
+    if (missingTable(error, 'categories')) return; // migration not deployed yet
+    collectSyncError(issues, 'Download categories', error);
+    return;
+  }
+  if (rows) {
+    const mapped = rows.map((row: Record<string, unknown>) => categoryFromRow(row));
+    await AsyncStorage.setItem(CATEGORIES_STORAGE_KEY, JSON.stringify(mapped));
+    categoriesPullSucceeded = true;
+  }
+};
+
+export const syncBudgetsLocalToCloud = async (issues: SyncIssue[] = []) => {
+  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+
+  const raw = await AsyncStorage.getItem(BUDGETS_STORAGE_KEY);
+  const budgets: Budget[] = raw ? JSON.parse(raw) : [];
+  const rows = budgets.map((budget) => rowFromBudget(session.user.id, budget));
+  await ensureCategoryRowsPushed(budgets.map((b) => b.categoryId));
+  for (let i = 0; i < rows.length; i += UPSERT_CHUNK_SIZE) {
+    const chunk = rows.slice(i, i + UPSERT_CHUNK_SIZE);
+    if (chunk.length === 0) continue;
+    const { error } = await upsertEntityRowsIfNewer(BUDGETS_UPSERT_RPC, 'budgets', chunk);
+    if (error) collectSyncError(issues, 'Upload budgets', error);
+  }
+};
+
+export const syncBudgetsCloudToLocal = async (issues: SyncIssue[] = []) => {
+  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+
+  const { data: rows, error } = await supabase
+    .from('budgets')
+    .select('*')
+    .order('updated_at', { ascending: false });
+  if (error) {
+    if (missingTable(error, 'budgets')) return; // migration not deployed yet
+    collectSyncError(issues, 'Download budgets', error);
+    return;
+  }
+  if (rows) {
+    const mapped = rows.map((row: Record<string, unknown>) => budgetFromRow(row));
+    await AsyncStorage.setItem(BUDGETS_STORAGE_KEY, JSON.stringify(mapped));
+  }
+};
+
+export const syncRecurringLocalToCloud = async (issues: SyncIssue[] = []) => {
+  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+
+  const raw = await AsyncStorage.getItem(RECURRING_STORAGE_KEY);
+  const rules: RecurringTransaction[] = raw ? JSON.parse(raw) : [];
+  const rows = rules.map((rule) => rowFromRecurring(session.user.id, rule));
+  await ensureCategoryRowsPushed(rules.map((r) => r.categoryId));
+  for (let i = 0; i < rows.length; i += UPSERT_CHUNK_SIZE) {
+    const chunk = rows.slice(i, i + UPSERT_CHUNK_SIZE);
+    if (chunk.length === 0) continue;
+    const { error } = await upsertEntityRowsIfNewer(RECURRING_UPSERT_RPC, 'recurring_transactions', chunk);
+    if (error) collectSyncError(issues, 'Upload recurring transactions', error);
+  }
+};
+
+export const syncRecurringCloudToLocal = async (issues: SyncIssue[] = []) => {
+  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+
+  const { data: rows, error } = await supabase
+    .from('recurring_transactions')
+    .select('*')
+    .order('updated_at', { ascending: false });
+  if (error) {
+    if (missingTable(error, 'recurring_transactions')) return; // migration not deployed yet
+    collectSyncError(issues, 'Download recurring transactions', error);
+    return;
+  }
+  if (rows) {
+    const mapped = rows.map((row: Record<string, unknown>) => recurringFromRow(row));
+    await AsyncStorage.setItem(RECURRING_STORAGE_KEY, JSON.stringify(mapped));
+  }
+};
+
 /** Single-transaction upsert (insert or replace by id). */
 export const pushTransaction = async (transaction: Transaction): Promise<boolean> => {
   const tx = ensureValidTransactionId(transaction);
@@ -541,6 +844,7 @@ export const pushTransaction = async (transaction: Transaction): Promise<boolean
   }
   if (!cloudSessionIsUsable(session)) return false;
 
+  await ensureCategoryRowsPushed([tx.categoryId]);
   const { error } = await upsertTransactionChunk(session.user.id, [tx as Transaction & { id: string }]);
 
   if (error) {
@@ -616,6 +920,77 @@ export const pushReminder = async (reminder: Reminder) => {
   }
 };
 
+export const pushCategory = async (category: CategoryRecord) => {
+  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+  const row = rowFromCategory(session.user.id, category);
+  const { error } = await upsertEntityRowsIfNewer(CATEGORIES_UPSERT_RPC, 'categories', [row]);
+  if (error) {
+    console.error('Error pushing category:', error);
+    showToast(`Could not save category to cloud: ${formatSupabaseError(error)}`, 'error');
+  }
+};
+
+export const pushBudget = async (budget: Budget) => {
+  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+  await ensureCategoryRowsPushed([budget.categoryId]);
+  const row = rowFromBudget(session.user.id, budget);
+  const { error } = await upsertEntityRowsIfNewer(BUDGETS_UPSERT_RPC, 'budgets', [row]);
+  if (error) {
+    console.error('Error pushing budget:', error);
+    showToast(`Could not save budget to cloud: ${formatSupabaseError(error)}`, 'error');
+  }
+};
+
+export const pushRecurring = async (rule: RecurringTransaction) => {
+  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+  await ensureCategoryRowsPushed([rule.categoryId]);
+  const row = rowFromRecurring(session.user.id, rule);
+  const { error } = await upsertEntityRowsIfNewer(RECURRING_UPSERT_RPC, 'recurring_transactions', [row]);
+  if (error) {
+    console.error('Error pushing recurring transaction:', error);
+    showToast(`Could not save recurring transaction to cloud: ${formatSupabaseError(error)}`, 'error');
+  }
+};
+
+/** Removes one category everywhere it is referenced (row + transactions' category_id). */
+export const deleteCategoryRemote = async (id: string) => {  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+
+  const { error: txError } = await supabase
+    .from('transactions')
+    .update({ category_id: null })
+    .eq('user_id', session.user.id)
+    .eq('category_id', id);
+  if (txError) {
+    console.error('Error clearing category references:', txError);
+    return;
+  }
+
+  const { error } = await supabase.from('categories').delete().eq('id', id).eq('user_id', session.user.id);
+  if (error) {
+    console.error('Error deleting category:', error);
+    showToast(`Could not delete category: ${formatSupabaseError(error)}`, 'error');
+  }
+};
+
+export const deleteRecurringRemote = async (id: string) => {
+  const session = await getSessionWithBriefRetry();
+  if (!session) return;
+
+  const { error } = await supabase
+    .from('recurring_transactions')
+    .delete()
+    .eq('id', id)
+    .eq('user_id', session.user.id);
+  if (error) {
+    console.error('Error deleting recurring transaction:', error);
+    showToast(`Could not delete recurring transaction: ${formatSupabaseError(error)}`, 'error');
+  }
+};
+
 /**
  * Push local changes, then pull remote and merge into AsyncStorage.
  */
@@ -625,12 +1000,20 @@ export const syncAll = async (): Promise<boolean> => {
 
   const issues: SyncIssue[] = [];
   try {
+    // Categories first: transactions/budgets/recurring rows carry a category_id
+    // foreign key, so the referenced rows must exist server-side before them.
+    await syncCategoriesLocalToCloud(issues);
     await syncLocalToCloud(issues);
     await syncGoalsLocalToCloud(issues);
     await syncRemindersLocalToCloud(issues);
+    await syncBudgetsLocalToCloud(issues);
+    await syncRecurringLocalToCloud(issues);
+    await syncCategoriesCloudToLocal(issues);
     await syncCloudToLocal(issues);
     await syncGoalsCloudToLocal(issues);
     await syncRemindersCloudToLocal(issues);
+    await syncBudgetsCloudToLocal(issues);
+    await syncRecurringCloudToLocal(issues);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
     collectSyncError(issues, 'Sync', { message });

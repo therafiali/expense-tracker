@@ -27,6 +27,9 @@ import {
   Save,
   Trash2,
   MessageCircle,
+  Tag,
+  Wallet,
+  Repeat,
 } from 'lucide-react-native';
 import { clearLocalAppStorage, getUserProfile, saveUserProfile, UserProfile } from '@/lib/storage';
 import { useRouter } from 'expo-router';
@@ -333,6 +336,48 @@ export default function ProfileScreen() {
             <Text style={[styles.rowText, { color: colors.text }]}>Currency</Text>
             <View style={styles.rowRight}>
               <Text style={[styles.rowValue, { color: colors.income }]}>{profile.currency}</Text>
+              <ChevronRight size={16} color={colors.placeholder} />
+            </View>
+          </TouchableOpacity>
+          <View style={[styles.rowDivider, { backgroundColor: colors.rowDivider }]} />
+          {/* Categories */}
+          <TouchableOpacity
+            style={styles.row}
+            onPress={() => router.push('/categories')}
+            activeOpacity={0.7}
+          >
+            <Tag size={18} color={colors.subtext} />
+            <Text style={[styles.rowText, { color: colors.text }]}>Categories</Text>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowValue, { color: colors.muted }]}>Manage</Text>
+              <ChevronRight size={16} color={colors.placeholder} />
+            </View>
+          </TouchableOpacity>
+          <View style={[styles.rowDivider, { backgroundColor: colors.rowDivider }]} />
+          {/* Budgets */}
+          <TouchableOpacity
+            style={styles.row}
+            onPress={() => router.push('/add-budget')}
+            activeOpacity={0.7}
+          >
+            <Wallet size={18} color={colors.subtext} />
+            <Text style={[styles.rowText, { color: colors.text }]}>Budgets</Text>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowValue, { color: colors.muted }]}>Soft limits</Text>
+              <ChevronRight size={16} color={colors.placeholder} />
+            </View>
+          </TouchableOpacity>
+          <View style={[styles.rowDivider, { backgroundColor: colors.rowDivider }]} />
+          {/* Recurring */}
+          <TouchableOpacity
+            style={styles.row}
+            onPress={() => router.push('/recurring')}
+            activeOpacity={0.7}
+          >
+            <Repeat size={18} color={colors.subtext} />
+            <Text style={[styles.rowText, { color: colors.text }]}>Recurring</Text>
+            <View style={styles.rowRight}>
+              <Text style={[styles.rowValue, { color: colors.muted }]}>Auto-posting</Text>
               <ChevronRight size={16} color={colors.placeholder} />
             </View>
           </TouchableOpacity>

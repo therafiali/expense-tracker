@@ -46,3 +46,6 @@ verify_jwt = false
 
 [functions.tip-dispatch]
 verify_jwt = false
+
+[functions.recurring-post]
+verify_jwt = false

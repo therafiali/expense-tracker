@@ -66,6 +66,7 @@ import {
   normalizeExpenseTag,
 } from '@/lib/storage';
 import { showUndoToast } from '@/lib/toast';
+import { findCategoryIdByName } from '@/lib/categories';
 import { TRANSACTIONS_SYNCED_EVENT } from '@/lib/sync';
 import { useTheme } from '@/lib/theme';
 import { radii } from '@/constants/designTokens';
@@ -109,15 +110,18 @@ function applyTimeFrom(isoSource: string, calendarDate: Date): Date {
 export default function AddTransactionScreen() {
   const scrollRef = useScrollToTopOnFocus();
   const router = useRouter();
-  const params = useLocalSearchParams<{ m?: string | string[]; id?: string | string[]; later?: string | string[] }>();
+  const params = useLocalSearchParams<{ m?: string | string[]; id?: string | string[]; later?: string | string[]; type?: string | string[] }>();
   const monthParam = typeof params.m === 'string' ? params.m : Array.isArray(params.m) ? params.m[0] : undefined;
   const idParam = typeof params.id === 'string' ? params.id : Array.isArray(params.id) ? params.id[0] : undefined;
   const laterParam = typeof params.later === 'string' ? params.later : Array.isArray(params.later) ? params.later[0] : undefined;
+  const typeParam = typeof params.type === 'string' ? params.type : Array.isArray(params.type) ? params.type[0] : undefined;
   const isEditMode = !!(monthParam && idParam);
   const isPlannedForm = laterParam === '1';
   const isPlannedEdit = isPlannedForm && !!idParam && !monthParam;
 
-  const [type, setType] = useState<TxType>(laterParam === '1' ? 'later' : 'expense');
+  const [type, setType] = useState<TxType>(
+    laterParam === '1' ? 'later' : typeParam === 'income' ? 'income' : 'expense',
+  );
   const [plannedLoaded, setPlannedLoaded] = useState(!isPlannedEdit);
   const [paidWith, setPaidWith] = useState<PaidWith>('cash');
   const [expenseTag, setExpenseTag] = useState<ExpenseTag | undefined>(undefined);
@@ -332,6 +336,13 @@ export default function AddTransactionScreen() {
     const kind = type === 'income' ? 'income' : 'expense';
     const paidWithValue: PaidWith | undefined = kind === 'expense' ? paidWith : undefined;
     const tagValue: ExpenseTag | undefined = kind === 'expense' ? expenseTag : undefined;
+    // Resolve the category name to its categories-table id. Unknown/virtual
+    // names stay undefined here — the text fallback keeps working and the
+    // sync backfill attaches the id once the record exists.
+    const categoryId =
+      kind === 'expense' && selectedCategory
+        ? await findCategoryIdByName(selectedCategory)
+        : undefined;
 
     if (isEditMode && originalTx) {
       await updateTransaction(originalTx, {
@@ -340,6 +351,7 @@ export default function AddTransactionScreen() {
         date: isoDate,
         note: note.trim() || undefined,
         category: kind === 'expense' ? selectedCategory! : undefined,
+        categoryId,
         type: kind,
         paidWith: paidWithValue,
         tag: tagValue,
@@ -350,6 +362,7 @@ export default function AddTransactionScreen() {
         date: isoDate,
         note: note.trim() || undefined,
         category: kind === 'expense' ? selectedCategory! : undefined,
+        categoryId,
         type: kind,
         paidWith: paidWithValue,
         tag: tagValue,

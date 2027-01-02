@@ -1,10 +1,11 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { parseISO } from 'date-fns';
 import { pushTransaction, patchTransaction, deleteTransactionRemote, syncProfile, requestSyncNow } from './sync';
+import { addCategoryRecord, getPickerCategories, DEFAULT_CATEGORIES } from './categories';
 import { ensureValidTransactionId, isValidUuid } from './ids';
 import { Category, Transaction, UserProfile, MonthData, getMonthKey, CURRENCY_SYMBOLS, EXPENSE_TAGS, expenseTagLabel, normalizeExpenseTag, type PaidWith, type ExpenseTag, type MonthReconciliation } from './types';
 
-export { Category, Transaction, UserProfile, MonthData, getMonthKey, EXPENSE_TAGS, expenseTagLabel, normalizeExpenseTag };
+export { Category, Transaction, UserProfile, MonthData, getMonthKey, EXPENSE_TAGS, expenseTagLabel, normalizeExpenseTag, DEFAULT_CATEGORIES };
 export type { PaidWith, ExpenseTag, MonthReconciliation };
 export { generateTransactionId, isValidUuid, ensureValidTransactionId } from './ids';
 
@@ -59,48 +60,28 @@ export const getMonthData = async (date: Date): Promise<MonthData> => {
   return { income: [], expenses: [] };
 };
 
-export const DEFAULT_CATEGORIES = [
-  { id: 'Petrol', label: 'Petrol', icon: 'Fuel', color: '#3B82F6' },
-  { id: 'Food', label: 'Food', icon: 'Utensils', color: '#F59E0B' },
-  { id: 'Repair', label: 'Repair', icon: 'Wrench', color: '#6366F1' },
-  { id: 'Shopping', label: 'Shopping', icon: 'ShoppingBag', color: '#EC4899' },
-  { id: 'Course', label: 'Course', icon: 'BookOpen', color: '#8B5CF6' },
-  { id: 'Education', label: 'Education', icon: 'GraduationCap', color: '#C14EE4' },
-  { id: 'Other', label: 'Other', icon: 'CircleEllipsis', color: '#6B7280' },
-];
-
+/**
+ * Picker list for category chips. Backed by the `categories` table records
+ * (see ./categories); `id` equals the category name for backward compat.
+ */
 export const getCategories = async () => {
   try {
-    const data = await AsyncStorage.getItem('custom_categories');
-    const custom = data ? JSON.parse(data) : [];
-    return [...DEFAULT_CATEGORIES, ...custom];
+    return await getPickerCategories();
   } catch (error) {
     console.error('Error fetching categories:', error);
     return DEFAULT_CATEGORIES;
   }
 };
 
+/** Creates a category record (synced). Returns undefined when the name exists. */
 export const addCategory = async (label: string) => {
   try {
-    const data = await AsyncStorage.getItem('custom_categories');
-    const custom = data ? JSON.parse(data) : [];
-    
-    // Check if already exists
-    if (custom.find((c: any) => c.label.toLowerCase() === label.toLowerCase())) return;
-    if (DEFAULT_CATEGORIES.find((c: any) => c.label.toLowerCase() === label.toLowerCase())) return;
-
-    const newCat = {
-      id: label,
-      label,
-      icon: 'Tag', // Default icon for custom categories
-      color: '#8B5CF6', // Default color
-    };
-    
-    await AsyncStorage.setItem('custom_categories', JSON.stringify([...custom, newCat]));
-    requestSyncNow();
-    return newCat;
+    const record = await addCategoryRecord({ name: label });
+    if (!record) return undefined;
+    return { id: record.name, label: record.name, icon: record.icon ?? 'Tag', color: '#8B5CF6' };
   } catch (error) {
     console.error('Error adding category:', error);
+    return undefined;
   }
 };
 
@@ -235,10 +216,16 @@ export const getSummaries = (data: MonthData) => {
 };
 
 export const getCategoryBreakdown = (expenses: Transaction[]) => {
-  const categories: Category[] = ['Food', 'Petrol', 'Repair', 'Shopping', 'Course', 'Education', 'Other'];
-  const breakdown = categories.map(cat => {
+  // Derived from the data (was a hardcoded list that silently dropped any
+  // category the user had added beyond the built-ins).
+  const seen = new Map<string, string>(); // lowercased name -> display name
+  for (const t of expenses) {
+    const name = t.category?.trim();
+    if (name && !seen.has(name.toLowerCase())) seen.set(name.toLowerCase(), name);
+  }
+  const breakdown = [...seen.values()].map((cat) => {
     const amount = expenses
-      .filter(t => t.category === cat)
+      .filter((t) => (t.category ?? '').trim().toLowerCase() === cat.toLowerCase())
       .reduce((sum, t) => sum + t.amount, 0);
     return { category: cat, amount };
   });
@@ -293,6 +280,9 @@ const FIXED_APP_KEYS = [
   'goal_progress_v1',
   'reminders_v1',
   'expense_prompts_v1',
+  'categories_v1',
+  'budgets_v1',
+  'recurring_v1',
 ] as const;
 
 /** Removes month buckets, custom categories, recent notes, and cached profile. Keeps theme and Supabase session. */

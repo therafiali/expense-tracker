@@ -46,6 +46,7 @@ import {
   Calendar,
   Scale,
   MessageCircle,
+  Repeat,
 } from 'lucide-react-native';
 import { useIsFocused } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
@@ -70,6 +71,11 @@ import {
   type MonthReconciliation,
 } from '@/lib/storage';
 import { iconForCategory, colorForCategory } from '@/components/category-icon';
+import { ActionDock } from '@/components/action-dock';
+import { budgetPeriodStart, budgetStatus, getActiveBudgets, type BudgetStatus } from '@/lib/budgets';
+import { getCategoryById } from '@/lib/categories';
+import { getRecurringRules, occurrenceIdsFor } from '@/lib/recurring';
+import type { Budget, RecurringTransaction } from '@/lib/types';
 
 import { useTheme, type ThemeColors } from '@/lib/theme';
 import { DATA_SYNCED_EVENT, TRANSACTIONS_SYNCED_EVENT } from '@/lib/sync';
@@ -124,6 +130,10 @@ export default function HomeScreen() {
   const [currentDate, setCurrentDate] = useState(new Date());
   const [data, setData] = useState<MonthData>({ income: [], expenses: [] });
   const [listData, setListData] = useState<MonthData>({ income: [], expenses: [] });
+  const [budgetRows, setBudgetRows] = useState<
+    { budget: Budget; spent: number; status: BudgetStatus; name?: string }[]
+  >([]);
+  const [recurringRules, setRecurringRules] = useState<RecurringTransaction[]>([]);
   const [loading, setLoading] = useState(false);
   const isFocused = useIsFocused();
   const { colors } = useTheme();
@@ -209,6 +219,42 @@ export default function HomeScreen() {
       });
     }
     setPlannedItems(await getPlannedExpenses());
+    getRecurringRules().then(setRecurringRules).catch(() => {});
+
+    // Budget progress (soft limits — display only, never blocks anything).
+    try {
+      const activeBudgets = await getActiveBudgets();
+      const now = new Date();
+      const earliestStart = budgetPeriodStart('weekly', now);
+      const [curMonth, prevMonthData] = await Promise.all([
+        getMonthData(now),
+        getMonthData(subMonths(now, 1)),
+      ]);
+      const recentExpenses = [...curMonth.expenses, ...prevMonthData.expenses].filter(
+        (t) => new Date(t.date).getTime() >= earliestStart.getTime(),
+      );
+      const rows = await Promise.all(
+        activeBudgets.map(async (budget) => {
+          const start = budgetPeriodStart(budget.period, now);
+          let name: string | undefined;
+          if (budget.categoryId) name = (await getCategoryById(budget.categoryId))?.name;
+          const spent = recentExpenses
+            .filter((t) => new Date(t.date).getTime() >= start.getTime())
+            .filter(
+              (t) =>
+                !budget.categoryId ||
+                t.categoryId === budget.categoryId ||
+                (!!name && (t.category ?? '').trim().toLowerCase() === name.toLowerCase()),
+            )
+            .reduce((sum, t) => sum + t.amount, 0);
+          return { budget, spent, status: budgetStatus(spent, budget.limitAmount), name };
+        }),
+      );
+      setBudgetRows(rows);
+    } catch (error) {
+      console.warn('[budgets] load failed:', error);
+    }
+
     setLoading(false);
   }, [currentDate, fromDate, toDate]);
 
@@ -238,6 +284,21 @@ export default function HomeScreen() {
       onSynced.remove();
     };
   }, [loadData]);
+
+  // Deterministic ids of recurring occurrences shown in the list, so auto-posted
+  // rows can be badged distinctly from manually entered ones.
+  const recurringIds = useMemo(() => {
+    if (recurringRules.length === 0) return new Set<string>();
+    const txs = [...listData.income, ...listData.expenses];
+    if (txs.length === 0) return new Set<string>();
+    const keys = txs
+      .filter((t) => t.id)
+      .map((t) => format(new Date(t.date), 'yyyy-MM-dd'));
+    if (keys.length === 0) return new Set<string>();
+    const from = keys.reduce((a, b) => (a < b ? a : b));
+    const to = keys.reduce((a, b) => (a > b ? a : b));
+    return occurrenceIdsFor(recurringRules, from, to);
+  }, [recurringRules, listData]);
 
   // Auto-prompt: once per month, ask the user to check their balance for the previous month
   useEffect(() => {
@@ -591,6 +652,67 @@ export default function HomeScreen() {
           <ChevronRight size={16} color={colors.muted} />
         </TouchableOpacity>
 
+        {/* Budgets (soft limits) */}
+        {budgetRows.length > 0 ? (
+          <>
+            <View style={styles.sectionHeader}>
+              <Text style={[styles.sectionTitle, { color: colors.text }]}>Budgets</Text>
+              <View style={styles.sectionActions}>
+                <TouchableOpacity
+                  onPress={() => router.push('/add-budget')}
+                  activeOpacity={0.7}
+                  hitSlop={8}
+                >
+                  <Text style={[styles.clearFilters, { color: colors.heading }]}>New</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+            {budgetRows.map(({ budget, spent, status, name }) => {
+              const pct =
+                budget.limitAmount > 0
+                  ? Math.min(100, Math.round((spent / budget.limitAmount) * 100))
+                  : 0;
+              const barColor =
+                status === 'over' ? '#EF4444' : status === 'warn' ? '#F59E0B' : colors.primary;
+              return (
+                <TouchableOpacity
+                  key={budget.id}
+                  activeOpacity={0.75}
+                  onPress={() =>
+                    router.push({ pathname: '/add-budget', params: { id: budget.id } })
+                  }
+                  style={[
+                    styles.budgetCard,
+                    { backgroundColor: colors.card, borderColor: colors.border },
+                  ]}
+                >
+                  <View style={styles.budgetTopRow}>
+                    <Text style={[styles.budgetName, { color: colors.text }]} numberOfLines={1}>
+                      {name ?? 'Overall'}
+                    </Text>
+                    <Text style={[styles.budgetAmount, { color: colors.text }]}>
+                      {spent.toFixed(0)} / {budget.limitAmount.toFixed(0)}
+                    </Text>
+                  </View>
+                  <View style={[styles.budgetTrack, { backgroundColor: colors.card2 }]}>
+                    <View
+                      style={[styles.budgetFill, { width: `${pct}%`, backgroundColor: barColor }]}
+                    />
+                  </View>
+                  <Text style={[styles.budgetMeta, { color: colors.muted }]}>
+                    {budget.period === 'weekly' ? 'This week' : 'This month'} · {pct}%
+                    {status === 'over'
+                      ? ' · over limit'
+                      : status === 'warn'
+                        ? ' · nearing limit'
+                        : ''}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </>
+        ) : null}
+
         {/* Transactions */}
         <View style={styles.sectionHeader}>
           <Text style={[styles.sectionTitle, { color: colors.text }]}>All Transactions</Text>
@@ -827,9 +949,14 @@ export default function HomeScreen() {
                         <Icon size={18} color={color} />
                       </View>
                       <View style={styles.txMeta}>
-                        <Text style={[styles.txTitle, { color: colors.text }]} numberOfLines={1}>
-                          {isIncome ? 'Income' : t.category}
-                        </Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                          <Text style={[styles.txTitle, { color: colors.text }]} numberOfLines={1}>
+                            {isIncome ? 'Income' : t.category}
+                          </Text>
+                          {t.id && recurringIds.has(t.id) ? (
+                            <Repeat size={12} color="#0EA5E9" />
+                          ) : null}
+                        </View>
                         <Text style={[styles.txNote, { color: colors.muted }]} numberOfLines={1}>
                           {subtitle}
                         </Text>
@@ -850,8 +977,11 @@ export default function HomeScreen() {
           ))
         )}
 
-        <View style={{ height: 24 }} />
+        <View style={{ height: 110 }} />
       </ScrollView>
+
+      {/* Quick-action dock (replaces the tab-bar FAB on Home — see (tabs)/_layout.tsx) */}
+      <ActionDock />
 
       <Modal visible={showComingUp} animationType="slide" onRequestClose={() => setShowComingUp(false)}>
         <SafeAreaView style={[styles.container, { backgroundColor: colors.bg }]} edges={['top']}>
@@ -1257,7 +1387,7 @@ function CarryForwardModal({
             <ArrowRightLeft size={24} color={colors.heading} />
           </View>
           <Text style={[styles.modalHeading, { color: colors.text }]}>
-            Add last month's savings? 💰
+            Add last month&apos;s savings? 💰
           </Text>
           <Text style={[styles.modalSub, { color: colors.muted }]}>
             You had money left over in {fromMonthLabel}. Want to start {toMonthLabel} with it?
@@ -1481,6 +1611,13 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   sectionTitle: { fontSize: 16, fontWeight: '700', flexShrink: 1 },
+  budgetCard: { borderRadius: 16, borderWidth: 1, padding: 12, marginBottom: 8, gap: 8 },
+  budgetTopRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  budgetName: { fontSize: 14, fontWeight: '700', flexShrink: 1 },
+  budgetAmount: { fontSize: 13, fontWeight: '700' },
+  budgetTrack: { height: 8, borderRadius: 4, overflow: 'hidden' },
+  budgetFill: { height: 8, borderRadius: 4 },
+  budgetMeta: { fontSize: 11 },
   comingBtn: {
     flexDirection: 'row',
     alignItems: 'center',
